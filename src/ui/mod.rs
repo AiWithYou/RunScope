@@ -13,10 +13,19 @@ const MAX_DETAIL_PANEL_HEIGHT: f32 = 520.0;
 const MIN_PROCESS_TABLE_HEIGHT: f32 = 160.0;
 const SPLITTER_HEIGHT: f32 = 8.0;
 
-pub fn draw(ctx: &egui::Context, app: &mut WatcherApp) {
+pub fn draw(
+    ctx: &egui::Context,
+    app: &mut WatcherApp,
+    recorder_open: &mut bool,
+    recording: bool,
+    stop: &mut bool,
+) {
     let visible = egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
         ui.add_space(4.0);
-        draw_toolbar_row(ui, ctx, app);
+        if app.show_settings || *recorder_open || app.pending_action.is_some() {
+            ui.disable();
+        }
+        draw_toolbar_row(ui, ctx, app, recorder_open, recording, stop);
         ui.add_space(3.0);
         draw_filter_row(ui, app);
         ui.add_space(3.0);
@@ -31,6 +40,9 @@ pub fn draw(ctx: &egui::Context, app: &mut WatcherApp) {
     });
 
     egui::CentralPanel::default().show(ctx, |ui| {
+        if app.show_settings || *recorder_open || app.pending_action.is_some() {
+            ui.disable();
+        }
         draw_process_split(ui, ctx, app, &visible.inner.indices);
     });
 
@@ -44,6 +56,7 @@ fn draw_process_split(
     app: &mut WatcherApp,
     rows: &[usize],
 ) {
+    let now = std::time::SystemTime::now();
     let available_width = ui.available_width();
     let available_height = ui.available_height();
     if available_width <= 0.0 || available_height <= 0.0 {
@@ -64,7 +77,7 @@ fn draw_process_split(
     );
     let mut table_ui = ui.child_ui(table_rect, egui::Layout::top_down(egui::Align::LEFT), None);
     table_ui.set_clip_rect(table_rect);
-    process_table::draw(&mut table_ui, app, table_rect.height(), rows);
+    process_table::draw(&mut table_ui, app, table_rect.height(), rows, now);
 
     let (splitter_rect, resize_response) = ui.allocate_exact_size(
         egui::vec2(available_width, SPLITTER_HEIGHT),
@@ -94,7 +107,7 @@ fn draw_process_split(
     detail_ui.add_space(4.0);
     draw_status_bar(&mut detail_ui, app);
     detail_ui.separator();
-    detail_panel::draw(&mut detail_ui, ctx, app, rows);
+    detail_panel::draw(&mut detail_ui, ctx, app, now);
 }
 
 fn clamped_detail_panel_height(requested: f32, full_height: f32) -> f32 {
@@ -131,10 +144,25 @@ fn draw_splitter(ui: &mut egui::Ui, rect: egui::Rect, response: &egui::Response)
     );
 }
 
-fn draw_toolbar_row(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut WatcherApp) {
+fn draw_toolbar_row(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    app: &mut WatcherApp,
+    recorder_open: &mut bool,
+    recording: bool,
+    stop: &mut bool,
+) {
     ui.horizontal_wrapped(|ui| {
         ui.heading("RunScope");
-        ui.label("Lightweight RAM/VRAM Process Inspector");
+        if ui.button("Flight Recorder").clicked() {
+            *recorder_open = true;
+        }
+        if recording {
+            ui.label("Recording");
+            if ui.button("Stop").clicked() {
+                *stop = true;
+            }
+        }
         ui.separator();
 
         if ui
@@ -298,7 +326,7 @@ fn draw_sort_row(ui: &mut egui::Ui, app: &mut WatcherApp, stats: VisibleProcessS
         }
 
         ui.separator();
-        ui.label(format!("Rows: {} / {}", stats.rows, app.processes.len()));
+        ui.label(format!("Rows: {} / {}", stats.rows, app.processes().len()));
         ui.separator();
         ui.label(format!(
             "RAM {}  |  VRAM {}  |  GPU {}  |  Web {}",
@@ -453,7 +481,12 @@ fn draw_pending_dialog(ctx: &egui::Context, app: &mut WatcherApp) {
                 }
                 if ui
                     .add(
-                        egui::Button::new(confirm_label).fill(egui::Color32::from_rgb(145, 40, 40)),
+                        egui::Button::new(
+                            egui::RichText::new(confirm_label)
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(egui::Color32::from_rgb(145, 40, 40)),
                     )
                     .clicked()
                 {

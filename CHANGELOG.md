@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Open Flight Recorder and stop recording from the inspector toolbar. The table keeps its headers visible and shows the active sort direction. Escape dismisses a confirmation or secondary window before table shortcuts resume.
+- Cache filtered rows and NVML sessions, query working directories on demand, and limit single-process action checks to the selected PID. Remove the unused CSV parser dependency.
+
 ## 2.0.0 — 2026-09-10
 
 ### Added

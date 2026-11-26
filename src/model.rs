@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::time::SystemTime;
 
 #[derive(Debug, Clone, Default)]
@@ -25,7 +24,7 @@ pub struct ProcessInfo {
     pub protection_reason: Option<String>,
     pub python_related: bool,
     pub codex_related: bool,
-    pub searchable_text_lower: String,
+    pub cwd_queried: bool,
 }
 
 impl ProcessInfo {
@@ -37,40 +36,60 @@ impl ProcessInfo {
         self.gpu.is_some()
     }
 
-    pub fn refresh_searchable_text(&mut self) {
-        self.searchable_text_lower = self.build_searchable_text_lower();
-    }
-
-    fn build_searchable_text_lower(&self) -> String {
-        let local_web = self.local_web_summary();
-        let mut text = String::with_capacity(
-            self.name.len()
-                + self.parent_name.as_deref().unwrap_or_default().len()
-                + self.exe_path.as_deref().unwrap_or_default().len()
-                + self.command_line.as_deref().unwrap_or_default().len()
-                + self.protection_reason.as_deref().unwrap_or_default().len()
-                + local_web.len()
-                + 64,
-        );
-        let _ = write!(
-            &mut text,
-            "{} {} {} {} {} {} {} {} {}",
-            self.scope.as_str(),
-            self.pid,
-            self.name,
-            self.parent_name.as_deref().unwrap_or_default(),
+    pub fn metadata_contains(&self, needle: &str) -> bool {
+        [
+            &self.name,
             self.exe_path.as_deref().unwrap_or_default(),
             self.command_line.as_deref().unwrap_or_default(),
-            self.protection_reason.as_deref().unwrap_or_default(),
-            local_web,
-            self.snapshot_state.as_str(),
-        );
-        if text.is_ascii() {
-            text.make_ascii_lowercase();
-            text
-        } else {
-            text.to_lowercase()
+        ]
+        .iter()
+        .any(|value| contains_lowercase(value, needle))
+    }
+
+    pub fn matches_any(&self, needle: &str) -> bool {
+        let mut digits = [0; 10];
+        let mut rest = self.pid;
+        let mut start = digits.len();
+        loop {
+            start -= 1;
+            digits[start] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
         }
+        digits[start..]
+            .windows(needle.len().max(1))
+            .any(|part| part == needle.as_bytes())
+            || self.metadata_contains(needle)
+            || [
+                self.scope.as_str(),
+                self.snapshot_state.as_str(),
+                self.parent_name.as_deref().unwrap_or_default(),
+                self.protection_reason.as_deref().unwrap_or_default(),
+            ]
+            .iter()
+            .any(|value| contains_lowercase(value, needle))
+            || self
+                .local_endpoints
+                .iter()
+                .any(|ep| contains_lowercase(&ep.url, needle))
+            || ((needle.contains(' ') || needle.contains(','))
+                && contains_lowercase(
+                    &format!(
+                        "{} {} {} {} {} {} {} {} {}",
+                        self.scope.as_str(),
+                        self.pid,
+                        self.name,
+                        self.parent_name.as_deref().unwrap_or_default(),
+                        self.exe_path.as_deref().unwrap_or_default(),
+                        self.command_line.as_deref().unwrap_or_default(),
+                        self.protection_reason.as_deref().unwrap_or_default(),
+                        self.local_web_summary(),
+                        self.snapshot_state.as_str()
+                    ),
+                    needle,
+                ))
     }
 
     pub fn local_web_summary(&self) -> String {
@@ -346,9 +365,54 @@ pub struct ProcessSnapshot {
     pub timing_status: String,
 }
 
+pub fn contains_lowercase(value: &str, lowercase_needle: &str) -> bool {
+    if lowercase_needle.is_empty() {
+        return true;
+    }
+    // Multibyte UTF-8 sequences only use bytes >= 0x80, so ASCII window comparison never splits a code point.
+    if lowercase_needle.is_ascii() {
+        let needle = lowercase_needle.as_bytes();
+        return value
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle));
+    }
+    value.to_lowercase().contains(lowercase_needle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_search_matches_japanese_paths_without_breaking_unicode_search() {
+        assert!(contains_lowercase(
+            r"C:\ユーザー\開発\Python\python.exe",
+            "python"
+        ));
+        assert!(contains_lowercase(
+            r"C:\ユーザー\開発\Python\python.exe",
+            "ユーザー"
+        ));
+        assert!(contains_lowercase(r"C:\ÄPP\ÄTool.exe", "äpp"));
+        assert!(!contains_lowercase(r"C:\ユーザー\開発\node.exe", "python"));
+    }
+
+    #[test]
+    fn unqualified_search_matches_comma_separated_local_web_summary() {
+        let process = ProcessInfo {
+            pid: 42,
+            name: "python.exe".to_string(),
+            local_endpoints: vec![
+                ListeningEndpoint::new("127.0.0.1".to_string(), 3000, false),
+                ListeningEndpoint::new("127.0.0.1".to_string(), 7860, false),
+            ],
+            ..Default::default()
+        };
+
+        assert!(process.matches_any("3000,"));
+        assert!(!process.matches_any("9999,"));
+    }
 
     #[test]
     fn local_web_table_prefers_common_ports_and_compacts_multiple_ports() {

@@ -10,13 +10,12 @@ pub fn assign_scopes(processes: &mut [ProcessInfo], settings: &Settings) {
     let ancestry = processes
         .iter()
         .map(|process| {
-            let text = text_of(process);
-            python_related.push(is_python_related(process, &text, &python_keywords));
+            python_related.push(is_python_related(process, &python_keywords));
             (
                 process.pid,
                 AncestryNode {
                     parent_pid: process.parent_pid,
-                    root_candidate: is_root_candidate(&text, &codex_root_keywords),
+                    root_candidate: is_root_candidate(process, &codex_root_keywords),
                 },
             )
         })
@@ -61,24 +60,7 @@ struct AncestryNode {
     root_candidate: bool,
 }
 
-fn text_of(p: &ProcessInfo) -> String {
-    let exe_path = p.exe_path.as_deref().unwrap_or_default();
-    let command_line = p.command_line.as_deref().unwrap_or_default();
-    let mut text = String::with_capacity(p.name.len() + exe_path.len() + command_line.len() + 2);
-    text.push_str(&p.name);
-    text.push(' ');
-    text.push_str(exe_path);
-    text.push(' ');
-    text.push_str(command_line);
-    if text.is_ascii() {
-        text.make_ascii_lowercase();
-        text
-    } else {
-        text.to_lowercase()
-    }
-}
-
-fn is_python_related(p: &ProcessInfo, text: &str, python_keywords: &[String]) -> bool {
+fn is_python_related(p: &ProcessInfo, python_keywords: &[String]) -> bool {
     let python_executable = [
         "python.exe",
         "pythonw.exe",
@@ -97,12 +79,12 @@ fn is_python_related(p: &ProcessInfo, text: &str, python_keywords: &[String]) ->
 
     for keyword in python_keywords {
         if keyword == ".py" {
-            if python_executable && text.contains(".py") {
+            if python_executable && p.metadata_contains(".py") {
                 return true;
             }
             continue;
         }
-        if text.contains(keyword) {
+        if matches_keyword(p, keyword) {
             return true;
         }
     }
@@ -110,10 +92,24 @@ fn is_python_related(p: &ProcessInfo, text: &str, python_keywords: &[String]) ->
     python_executable
 }
 
-fn is_root_candidate(text: &str, codex_root_keywords: &[String]) -> bool {
+fn is_root_candidate(p: &ProcessInfo, codex_root_keywords: &[String]) -> bool {
     codex_root_keywords
         .iter()
-        .any(|keyword| text.contains(keyword))
+        .any(|keyword| matches_keyword(p, keyword))
+}
+
+fn matches_keyword(p: &ProcessInfo, keyword: &str) -> bool {
+    p.metadata_contains(keyword)
+        || (keyword.contains(' ')
+            && crate::model::contains_lowercase(
+                &format!(
+                    "{} {} {}",
+                    p.name,
+                    p.exe_path.as_deref().unwrap_or_default(),
+                    p.command_line.as_deref().unwrap_or_default()
+                ),
+                keyword,
+            ))
 }
 
 fn lowercase_keywords(keywords: &[String]) -> Vec<String> {
@@ -194,6 +190,24 @@ mod tests {
             processes[0].protection_reason.as_deref(),
             Some("Built-in critical process")
         );
+    }
+
+    #[test]
+    fn custom_keywords_can_cross_metadata_fields() {
+        let settings = Settings {
+            python_keywords: vec!["WORKER /bin".into()],
+            codex_root_keywords: vec!["/bin/run --serve".into()],
+            ..Default::default()
+        };
+        let mut row = ProcessInfo {
+            pid: 1234,
+            name: "worker".into(),
+            exe_path: Some("/bin/run".into()),
+            command_line: Some("--serve".into()),
+            ..Default::default()
+        };
+        assign_scopes(std::slice::from_mut(&mut row), &settings);
+        assert!(row.python_related && row.codex_related);
     }
 
     #[test]

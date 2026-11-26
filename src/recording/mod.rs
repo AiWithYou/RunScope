@@ -270,12 +270,16 @@ impl Tracker {
             .iter()
             .filter_map(|p| ProcessKey::of(p).map(|k| (p.pid, k)))
             .collect();
+        let mut hints = HashMap::new();
         let mut chosen: HashSet<u32> = match &self.config.mode {
             CaptureMode::All => all.iter().map(|p| p.pid).collect(),
             CaptureMode::AiWorkloads => all
                 .iter()
-                .filter(|p| is_ai_workload(p))
-                .map(|p| p.pid)
+                .filter_map(|p| {
+                    let hint = workload_hint(p);
+                    hints.insert(p.pid, hint);
+                    (hint != "Other").then_some(p.pid)
+                })
                 .collect(),
             CaptureMode::Tree { root } => {
                 self.retained_tree.retain(|k| keys.get(&k.pid) == Some(k));
@@ -335,7 +339,11 @@ impl Tracker {
                     identity,
                     parent_pid: process.parent_pid,
                     name: clipped(&process.name, 256),
-                    workload_hint: workload_hint(process).into(),
+                    workload_hint: hints
+                        .get(&process.pid)
+                        .copied()
+                        .unwrap_or_else(|| workload_hint(process))
+                        .into(),
                     ram_bytes: process.ram_bytes,
                     vram_bytes: process.vram_bytes(),
                     cpu_percent: telemetry
@@ -447,34 +455,28 @@ pub fn clipped(text: &str, max_chars: usize) -> String {
 }
 
 pub fn workload_hint(process: &ProcessInfo) -> &'static str {
-    let text = format!(
-        "{} {} {}",
-        process.name,
-        process.exe_path.as_deref().unwrap_or_default(),
-        process.command_line.as_deref().unwrap_or_default()
-    )
-    .to_lowercase();
-    if text.contains("comfyui") {
+    if process.metadata_contains("comfyui") {
         "ComfyUI"
-    } else if text.contains("forge") || text.contains("stable-diffusion-webui") {
+    } else if process.metadata_contains("forge")
+        || process.metadata_contains("stable-diffusion-webui")
+    {
         "Forge/WebUI"
-    } else if text.contains("ollama") {
+    } else if process.metadata_contains("ollama") {
         "Ollama"
-    } else if text.contains("llama-server") || text.contains("llama.cpp") {
+    } else if process.metadata_contains("llama-server") || process.metadata_contains("llama.cpp") {
         "llama.cpp"
-    } else if text.contains("train") || text.contains("accelerate") || text.contains("kohya") {
+    } else if process.metadata_contains("train")
+        || process.metadata_contains("accelerate")
+        || process.metadata_contains("kohya")
+    {
         "Training candidate"
-    } else if process.python_related || process.name.to_lowercase().contains("python") {
+    } else if process.python_related || crate::model::contains_lowercase(&process.name, "python") {
         "Python"
     } else if process.is_gpu_active() {
         "GPU workload"
     } else {
         "Other"
     }
-}
-
-fn is_ai_workload(process: &ProcessInfo) -> bool {
-    workload_hint(process) != "Other"
 }
 
 pub fn root_for_pid(snapshot: &ProcessSnapshot, pid: u32) -> anyhow::Result<ProcessKey> {

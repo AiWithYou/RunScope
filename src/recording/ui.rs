@@ -150,7 +150,7 @@ impl DiagnosticsApp {
 }
 
 impl eframe::App for DiagnosticsApp {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(run) = &mut self.run {
             run.poll();
         }
@@ -164,17 +164,15 @@ impl eframe::App for DiagnosticsApp {
         if self.exit_requested && !self.active() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        egui::TopBottomPanel::top("flight_recorder_toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong("RunScope 2");
-                if ui.button(if self.active() { "Recording · open recorder" } else { "Flight recorder" }).clicked() { self.show_recorder = true; }
-                if self.active() {
-                    if ui.button("Stop recording").clicked() { if let Some(run) = &mut self.run { run.stop(); } }
-                    ui.small("Independent sampling; opening/closing the recorder window does not affect recording.");
-                } else { ui.small("Opt-in RAM / VRAM / CPU / I/O history and recoverable reports"); }
-            });
-        });
-        self.inspector.update(ctx, frame);
+        let active = self.active();
+        let mut stop = false;
+        self.inspector
+            .update(ctx, &mut self.show_recorder, active, &mut stop);
+        if stop {
+            if let Some(run) = &mut self.run {
+                run.stop();
+            }
+        }
         if self.show_recorder {
             self.window(ctx);
         }

@@ -43,6 +43,9 @@ struct NvmlProcessInfo {
     compute_instance_id: u32,
 }
 
+// Both _v2 and _v3 exports take nvmlProcessInfo_v2_t (including the two MIG IDs).
+const _: () = assert!(std::mem::size_of::<NvmlProcessInfo>() == 24);
+
 type NvmlInitV2 = unsafe extern "C" fn() -> NvmlReturn;
 type NvmlShutdown = unsafe extern "C" fn() -> NvmlReturn;
 type NvmlDeviceGetCountV2 = unsafe extern "C" fn(*mut u32) -> NvmlReturn;
@@ -57,6 +60,11 @@ struct NvmlLibrary {
 
 impl NvmlLibrary {
     fn load() -> anyhow::Result<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static MISSING: AtomicBool = AtomicBool::new(false);
+        if MISSING.load(Ordering::Relaxed) {
+            bail!("nvml.dll not found in Windows System32");
+        }
         let module = unsafe {
             LoadLibraryExW(
                 w!("nvml.dll"),
@@ -64,6 +72,11 @@ impl NvmlLibrary {
                 LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
         }
+        .inspect_err(|error| {
+            if error.code() == windows::core::HRESULT::from_win32(126) {
+                MISSING.store(true, Ordering::Relaxed);
+            }
+        })
         .context("nvml.dll not found in Windows System32")?;
         Ok(Self { module })
     }
@@ -86,68 +99,86 @@ impl Drop for NvmlLibrary {
     }
 }
 
-pub fn collect_vram_by_pid_nvml() -> anyhow::Result<HashMap<u32, VramUsage>> {
-    let nvml = NvmlLibrary::load()?;
+pub struct NvmlSession {
+    _library: NvmlLibrary,
+    shutdown: NvmlShutdown,
+    device_count: NvmlDeviceGetCountV2,
+    devices: Vec<(NvmlDevice, String)>,
+    compute_processes: NvmlDeviceGetRunningProcesses,
+    graphics_processes: NvmlDeviceGetRunningProcesses,
+}
 
-    unsafe {
-        let init: NvmlInitV2 = nvml.symbol(b"nvmlInit_v2\0")?;
-        let shutdown: NvmlShutdown = nvml.symbol(b"nvmlShutdown\0")?;
-        let device_count: NvmlDeviceGetCountV2 = nvml.symbol(b"nvmlDeviceGetCount_v2\0")?;
-        let handle_by_index: NvmlDeviceGetHandleByIndexV2 =
-            nvml.symbol(b"nvmlDeviceGetHandleByIndex_v2\0")?;
-        let device_name: NvmlDeviceGetName = nvml.symbol(b"nvmlDeviceGetName\0")?;
-        let compute_processes: NvmlDeviceGetRunningProcesses =
-            nvml.symbol(b"nvmlDeviceGetComputeRunningProcesses_v3\0")?;
-        let graphics_processes: NvmlDeviceGetRunningProcesses =
-            nvml.symbol(b"nvmlDeviceGetGraphicsRunningProcesses_v3\0")?;
-
-        check(init(), "nvmlInit_v2")?;
-
-        let collect_result = collect_devices(
-            device_count,
-            handle_by_index,
-            device_name,
-            compute_processes,
-            graphics_processes,
-        );
-        let _ = shutdown();
-        collect_result
+impl Drop for NvmlSession {
+    fn drop(&mut self) {
+        unsafe {
+            (self.shutdown)();
+        }
     }
 }
 
-unsafe fn collect_devices(
-    device_count: NvmlDeviceGetCountV2,
-    handle_by_index: NvmlDeviceGetHandleByIndexV2,
-    device_name: NvmlDeviceGetName,
-    compute_processes: NvmlDeviceGetRunningProcesses,
-    graphics_processes: NvmlDeviceGetRunningProcesses,
-) -> anyhow::Result<HashMap<u32, VramUsage>> {
-    let mut count = 0;
-    check(device_count(&mut count), "nvmlDeviceGetCount_v2")?;
-    let mut per_device = HashMap::new();
+impl NvmlSession {
+    pub fn open() -> anyhow::Result<Self> {
+        let nvml = NvmlLibrary::load()?;
+        unsafe {
+            let init: NvmlInitV2 = nvml.symbol(b"nvmlInit_v2\0")?;
+            let shutdown: NvmlShutdown = nvml.symbol(b"nvmlShutdown\0")?;
+            let device_count: NvmlDeviceGetCountV2 = nvml.symbol(b"nvmlDeviceGetCount_v2\0")?;
+            let handle_by_index: NvmlDeviceGetHandleByIndexV2 =
+                nvml.symbol(b"nvmlDeviceGetHandleByIndex_v2\0")?;
+            let device_name: NvmlDeviceGetName = nvml.symbol(b"nvmlDeviceGetName\0")?;
+            let compute_processes: NvmlDeviceGetRunningProcesses = nvml
+                .symbol(b"nvmlDeviceGetComputeRunningProcesses_v3\0")
+                .or_else(|_| nvml.symbol(b"nvmlDeviceGetComputeRunningProcesses_v2\0"))?;
+            let graphics_processes: NvmlDeviceGetRunningProcesses = nvml
+                .symbol(b"nvmlDeviceGetGraphicsRunningProcesses_v3\0")
+                .or_else(|_| nvml.symbol(b"nvmlDeviceGetGraphicsRunningProcesses_v2\0"))?;
 
-    for index in 0..count {
-        let mut device: NvmlDevice = null_mut();
-        if handle_by_index(index, &mut device) != NVML_SUCCESS {
-            continue;
-        }
-        let name = read_device_name(device_name, device).unwrap_or_else(|| "NVIDIA".to_string());
+            check(init(), "nvmlInit_v2")?;
 
-        for info in read_processes(device, compute_processes, "compute")? {
-            add_device_usage(&mut per_device, index, info, &name, GpuProcessType::Compute);
-        }
-        for info in read_processes(device, graphics_processes, "graphics")? {
-            add_device_usage(
-                &mut per_device,
-                index,
-                info,
-                &name,
-                GpuProcessType::Graphics,
-            );
+            let mut session = Self {
+                _library: nvml,
+                shutdown,
+                device_count,
+                devices: Vec::new(),
+                compute_processes,
+                graphics_processes,
+            };
+            let mut count = 0;
+            check(device_count(&mut count), "nvmlDeviceGetCount_v2")?;
+            for index in 0..count {
+                let mut device = null_mut();
+                check(
+                    handle_by_index(index, &mut device),
+                    "nvmlDeviceGetHandleByIndex_v2",
+                )?;
+                let name = read_device_name(device_name, device).unwrap_or_else(|| "NVIDIA".into());
+                session.devices.push((device, name));
+            }
+            Ok(session)
         }
     }
 
-    Ok(collapse_device_usage(per_device))
+    pub fn collect(&self) -> anyhow::Result<HashMap<u32, VramUsage>> {
+        unsafe {
+            let mut count = 0;
+            check((self.device_count)(&mut count), "nvmlDeviceGetCount_v2")?;
+            if count as usize != self.devices.len() {
+                bail!("NVML device count changed");
+            }
+            let mut per_device = HashMap::new();
+            for (index, (device, name)) in self.devices.iter().enumerate() {
+                let index = index as u32;
+                for info in read_processes(*device, self.compute_processes, "compute")? {
+                    add_device_usage(&mut per_device, index, info, name, GpuProcessType::Compute);
+                }
+                for info in read_processes(*device, self.graphics_processes, "graphics")? {
+                    add_device_usage(&mut per_device, index, info, name, GpuProcessType::Graphics);
+                }
+            }
+
+            Ok(collapse_device_usage(per_device))
+        }
+    }
 }
 
 unsafe fn read_device_name(device_name: NvmlDeviceGetName, device: NvmlDevice) -> Option<String> {

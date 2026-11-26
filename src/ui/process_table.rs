@@ -24,61 +24,77 @@ enum CellAlign {
 }
 
 enum TableAction {
+    CopyCwd(u32),
+    Opened(String),
     Close(u32),
     Kill(u32),
     KillTree(u32),
 }
 
-pub fn draw(ui: &mut egui::Ui, app: &mut WatcherApp, max_height: f32, rows: &[usize]) {
+pub fn draw(
+    ui: &mut egui::Ui,
+    app: &mut WatcherApp,
+    max_height: f32,
+    rows: &[usize],
+    now: std::time::SystemTime,
+) {
     let advanced = app.settings.table_view == TableView::Advanced;
-    let mut selected_pid = app
-        .selected_pid
-        .filter(|pid| rows.iter().any(|index| app.processes[*index].pid == *pid));
-    let mut table_action = None;
-    let mut requested_sort = None;
-    let table_height = max_height.max(0.0);
-    let scroll_request = app.take_table_scroll_request();
-
-    let mut scroll_area = egui::ScrollArea::both()
-        .id_source("process_table_scroll")
-        .auto_shrink([false, false])
-        .max_height(table_height);
-    if let Some(row) = scroll_request {
-        scroll_area = scroll_area.vertical_scroll_offset((row + 1) as f32 * ROW_HEIGHT);
-    }
-    scroll_area.show_rows(ui, ROW_HEIGHT, rows.len() + 1, |ui, visible_rows| {
-        ui.set_min_width(table_width(advanced));
-        for visible_row in visible_rows {
-            if visible_row == 0 {
-                requested_sort = draw_header(ui, advanced, app.sort).or(requested_sort);
-                if rows.is_empty() {
-                    if app.loading {
-                        ui.label("Loading process snapshot...");
-                    } else if app.last_updated.is_none() {
-                        ui.label(
-                            "Click Load / Reload (or press F5) to collect the first snapshot.",
-                        );
-                    } else {
-                        ui.label("No processes match the current search and filters.");
-                    }
-                }
-                continue;
-            }
-
-            let row = visible_row - 1;
-            let process = &app.processes[rows[row]];
-            let selected = selected_pid == Some(process.pid);
-            draw_process_row(
-                ui,
-                process,
-                row,
-                selected,
-                advanced,
-                &mut selected_pid,
-                &mut table_action,
-            );
-        }
+    let mut selected_pid = app.selected_pid.filter(|pid| {
+        app.index_of(*pid)
+            .is_some_and(|i| rows.binary_search(&i).is_ok())
     });
+    let mut table_action = None;
+    let scroll_request = app.take_table_scroll_request();
+    let id = ui.make_persistent_id(egui::Id::new("process_table_scroll"));
+    let offset = egui::scroll_area::State::load(ui.ctx(), id)
+        .unwrap_or_default()
+        .offset;
+    let requested_sort = draw_header(ui, advanced, app.sort, offset.x);
+    if rows.is_empty() {
+        ui.label(if app.loading {
+            "Loading process snapshot..."
+        } else if app.last_updated.is_none() {
+            "Click Load / Reload (or press F5) to collect the first snapshot."
+        } else {
+            "No processes match the current search and filters."
+        });
+    } else {
+        let body_height = (max_height - ROW_HEIGHT - ui.spacing().item_spacing.y)
+            .max(0.0)
+            .min(ui.available_height());
+
+        let mut area = egui::ScrollArea::both()
+            .id_source("process_table_scroll")
+            .max_height(body_height)
+            .auto_shrink([false, false]);
+        if let Some(row) = scroll_request {
+            let top = row as f32 * (ROW_HEIGHT + ui.spacing().item_spacing.y);
+            let bottom = top + ROW_HEIGHT;
+            if top < offset.y {
+                area = area.vertical_scroll_offset(top);
+            } else if bottom > offset.y + body_height {
+                area = area.vertical_scroll_offset((bottom - body_height).max(0.0));
+            }
+        }
+        let output = area.show_rows(ui, ROW_HEIGHT, rows.len(), |ui, visible_rows| {
+            ui.set_min_width(table_width(advanced));
+            for row in visible_rows {
+                let process = &app.processes()[rows[row]];
+                let selected = selected_pid == Some(process.pid);
+                draw_process_row(
+                    ui,
+                    process,
+                    row,
+                    (selected, advanced, now),
+                    &mut selected_pid,
+                    &mut table_action,
+                );
+            }
+        });
+        if output.state.offset.x != offset.x {
+            ui.ctx().request_repaint();
+        }
+    }
 
     app.selected_pid = selected_pid;
     if let Some(sort) = requested_sort {
@@ -86,6 +102,19 @@ pub fn draw(ui: &mut egui::Ui, app: &mut WatcherApp, max_height: f32, rows: &[us
     }
     if let Some(action) = table_action {
         match action {
+            TableAction::Opened(url) => app.status = format!("Opened {url}"),
+            TableAction::CopyCwd(pid) => {
+                app.ensure_cwd(pid);
+                if let Some(cwd) = app
+                    .index_of(pid)
+                    .and_then(|i| app.processes()[i].cwd.as_ref())
+                {
+                    ui.ctx().copy_text(cwd.clone());
+                    app.status = "Copied working directory.".into();
+                } else {
+                    app.status = "Working directory unavailable.".into();
+                }
+            }
             TableAction::Close(pid) => {
                 app.selected_pid = Some(pid);
                 app.request_close_selected();
@@ -102,16 +131,25 @@ pub fn draw(ui: &mut egui::Ui, app: &mut WatcherApp, max_height: f32, rows: &[us
     }
 }
 
-fn draw_header(ui: &mut egui::Ui, advanced: bool, current_sort: SortPreset) -> Option<SortPreset> {
-    let width = table_width(advanced).max(ui.available_width());
+fn draw_header(
+    ui: &mut egui::Ui,
+    advanced: bool,
+    current_sort: SortPreset,
+    offset_x: f32,
+) -> Option<SortPreset> {
+    let width = ui.available_width();
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), egui::Sense::click());
+    let mut header_ui = ui.child_ui(rect, *ui.layout(), None);
+    header_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+    let ui = &mut header_ui;
+    let origin_x = rect.left() - offset_x;
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
 
     let font = egui::TextStyle::Button.resolve(ui.style());
     let color = ui.visuals().strong_text_color();
-    let mut x = rect.left();
+    let mut x = origin_x;
     paint_header_cell(
         ui,
         next_rect(rect, &mut x, SCOPE_WIDTH),
@@ -121,19 +159,32 @@ fn draw_header(ui: &mut egui::Ui, advanced: bool, current_sort: SortPreset) -> O
     paint_header_cell(
         ui,
         next_rect(rect, &mut x, PID_WIDTH),
-        "PID",
+        match current_sort {
+            SortPreset::PidAsc => "PID ▲",
+            SortPreset::PidDesc => "PID ▼",
+            _ => "PID",
+        },
         CellAlign::Right,
     );
     paint_header_cell(
         ui,
         next_rect(rect, &mut x, NAME_WIDTH),
-        "Process Name",
+        match current_sort {
+            SortPreset::NameAsc => "Process Name ▲",
+            SortPreset::NameDesc => "Process Name ▼",
+            _ => "Process Name",
+        },
         CellAlign::Left,
     );
     paint_text(
         ui,
         next_rect(rect, &mut x, RAM_WIDTH),
-        "RAM MB (delta)",
+        match current_sort {
+            SortPreset::RamAsc => "RAM MB ▲",
+            SortPreset::RamDesc => "RAM MB ▼",
+            SortPreset::RamGrowth => "Δ RAM MB ▼",
+            _ => "RAM MB (delta)",
+        },
         CellAlign::Right,
         color,
         font.clone(),
@@ -141,7 +192,12 @@ fn draw_header(ui: &mut egui::Ui, advanced: bool, current_sort: SortPreset) -> O
     paint_text(
         ui,
         next_rect(rect, &mut x, VRAM_WIDTH),
-        "VRAM MB (delta)",
+        match current_sort {
+            SortPreset::VramAsc => "VRAM MB ▲",
+            SortPreset::VramDesc => "VRAM MB ▼",
+            SortPreset::VramGrowth => "Δ VRAM MB ▼",
+            _ => "VRAM MB (delta)",
+        },
         CellAlign::Right,
         color,
         font.clone(),
@@ -155,7 +211,11 @@ fn draw_header(ui: &mut egui::Ui, advanced: bool, current_sort: SortPreset) -> O
     paint_header_cell(
         ui,
         next_rect(rect, &mut x, AGE_WIDTH),
-        "Age",
+        match current_sort {
+            SortPreset::AgeNewest => "Age ▲",
+            SortPreset::AgeOldest => "Age ▼",
+            _ => "Age",
+        },
         CellAlign::Left,
     );
     if advanced {
@@ -185,12 +245,19 @@ fn draw_header(ui: &mut egui::Ui, advanced: bool, current_sort: SortPreset) -> O
         );
     }
 
+    if response
+        .hover_pos()
+        .and_then(|p| sort_for_header_x(p.x - origin_x, current_sort))
+        .is_some()
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let response =
         response.on_hover_text("Click PID, Process Name, RAM, VRAM, or Age to toggle sorting.");
     if response.clicked() {
         response
             .interact_pointer_pos()
-            .and_then(|position| sort_for_header_x(position.x - rect.left(), current_sort))
+            .and_then(|position| sort_for_header_x(position.x - origin_x, current_sort))
     } else {
         None
     }
@@ -260,11 +327,11 @@ fn draw_process_row(
     ui: &mut egui::Ui,
     process: &ProcessInfo,
     row: usize,
-    selected: bool,
-    advanced: bool,
+    display: (bool, bool, std::time::SystemTime),
     selected_pid: &mut Option<u32>,
     table_action: &mut Option<TableAction>,
 ) {
+    let (selected, advanced, now) = display;
     let width = table_width(advanced).max(ui.available_width());
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), egui::Sense::click());
@@ -351,7 +418,7 @@ fn draw_process_row(
     paint_text(
         ui,
         next_rect(rect, &mut x, AGE_WIDTH),
-        &formatter::age_text(process.start_time),
+        &formatter::age_text_at(process.start_time, now),
         CellAlign::Left,
         text_color,
         body_font.clone(),
@@ -398,8 +465,14 @@ fn draw_process_row(
         .input(|input| input.pointer.hover_pos())
         .is_some_and(|pos| local_web_rect.contains(pos));
     let response = if hovered_local_web && local_web_url.is_some() {
-        response.on_hover_text(process.local_web_summary())
-    } else if process.ram_delta_bytes.is_some() || process.vram_delta_bytes.is_some() {
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_ui(|ui| {
+                ui.label(process.local_web_summary());
+            })
+    } else if response.hovered()
+        && (process.ram_delta_bytes.is_some() || process.vram_delta_bytes.is_some())
+    {
         response.on_hover_text(format!(
             "Snapshot state: {}\nRAM delta: {} MB\nVRAM delta: {} MB",
             process.snapshot_state,
@@ -414,12 +487,14 @@ fn draw_process_row(
         *selected_pid = Some(process.pid);
         if let Some(url) = local_web_url {
             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            *table_action = Some(TableAction::Opened(url.to_string()));
         }
     } else if response.clicked() {
         *selected_pid = Some(process.pid);
         if hovered_local_web {
             if let Some(url) = local_web_url {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                *table_action = Some(TableAction::Opened(url.to_string()));
             }
         }
     }
@@ -451,7 +526,9 @@ fn paint_text(
     font: egui::FontId,
 ) {
     let clip_rect = rect.shrink2(egui::vec2(2.0, 0.0));
-    let painter = ui.painter().with_clip_rect(clip_rect);
+    let painter = ui
+        .painter()
+        .with_clip_rect(clip_rect.intersect(ui.clip_rect()));
     let (pos, anchor) = match align {
         CellAlign::Left => (
             egui::pos2(rect.left() + CELL_PAD_X, rect.center().y),
@@ -466,7 +543,7 @@ fn paint_text(
 }
 
 fn paint_scope_badge(ui: &mut egui::Ui, rect: egui::Rect, scope: ProcessScope, selected: bool) {
-    let (fill, stroke, text_color) = scope_badge_style(scope, selected);
+    let (fill, stroke, text_color) = scope_badge_style(scope, selected, ui.visuals().dark_mode);
     let label = scope.as_str();
     let badge_width = ((label.chars().count() as f32 * 7.0) + 18.0).min(rect.width() - 12.0);
     let badge_rect = egui::Rect::from_min_size(
@@ -487,6 +564,7 @@ fn paint_scope_badge(ui: &mut egui::Ui, rect: egui::Rect, scope: ProcessScope, s
 fn scope_badge_style(
     scope: ProcessScope,
     selected: bool,
+    dark: bool,
 ) -> (egui::Color32, egui::Stroke, egui::Color32) {
     let (fill, text) = match scope {
         ProcessScope::CodexGpu => (
@@ -514,6 +592,7 @@ fn scope_badge_style(
             egui::Color32::from_rgb(72, 76, 80),
         ),
     };
+    let (fill, text) = if dark { (text, fill) } else { (fill, text) };
     let stroke = if selected {
         egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(80, 120, 150))
     } else {
@@ -540,6 +619,7 @@ fn draw_process_context_menu(
     if let Some(url) = process.primary_local_web_url() {
         if ui.button("Open Local Web").clicked() {
             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            *table_action = Some(TableAction::Opened(url.to_string()));
             ui.close_menu();
         }
         if ui.button("Copy URL").clicked() {
@@ -580,15 +660,16 @@ fn draw_process_context_menu(
     } else {
         ui.add_enabled(false, egui::Button::new("Copy Command Line"));
     }
-    if let Some(cwd) = &process.cwd {
-        if ui.button("Copy CWD").clicked() {
-            ui.ctx().copy_text(cwd.clone());
-            ui.close_menu();
-        }
-    } else {
-        ui.add_enabled(false, egui::Button::new("Copy CWD"));
+    if ui
+        .add_enabled(
+            !process.cwd_queried || process.cwd.is_some(),
+            egui::Button::new("Copy CWD"),
+        )
+        .clicked()
+    {
+        *table_action = Some(TableAction::CopyCwd(process.pid));
+        ui.close_menu();
     }
-
     ui.separator();
     if process.protected {
         ui.add_enabled(false, egui::Button::new("Close"));

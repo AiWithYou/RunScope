@@ -153,7 +153,7 @@ GitHub ActionsでもWindows上で `dist\RunScope.exe`、`dist\RunScope-windows-x
 3. SortからRAM、VRAM、増加量、名前、PID、年齢で並び替えます。対応する列見出しもクリックできます。
 4. Quick filterを1つ以上選び、AND条件で絞り込みます。`All` は全Quick filterを解除します。
 5. `Compact` では主要列だけ、`Advanced` ではParent/Path/Command Lineも含めて確認できます。
-6. 行を選択して下部詳細パネルを確認します。Path、Command Line、CWD、Virtual Memoryは詳細パネルに表示されます。
+6. 列見出しは縦スクロール中も固定されます。行を選択すると対象 PID の CWD を取得します。Path、Command Line、CWD、Virtual Memoryは詳細パネルに表示されます。
 7. プロセス一覧と詳細パネルの境界をドラッグすると、一覧と詳細の高さを変更できます。
 8. 終了前に `Local Web` を確認します。そのPIDが開いているWebUIや開発サーバー候補を見つけられます。
 9. `Local Web` 列のリンクをクリックして候補URLを開けます。複数ポートがある場合もprimary URLを表示し、詳細パネルに全URLを表示します。
@@ -215,7 +215,7 @@ RunScopeは、失敗してもアプリを落とさない形で複数のVRAM取�
 
 1. `nvml.dll` の動的ロード
 2. Windows GPU Process Memoryパフォーマンスカウンター
-3. `nvidia-smi` fallback
+3. NVML がエラーになり Windows GPU counters でも取得できない場合のみ `nvidia-smi` を実行します。
 
 ```powershell
 nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv,noheader,nounits
@@ -472,7 +472,7 @@ To save the normal-renderer output as a BMP (with `--load`, capture occurs after
 3. Sort by RAM, VRAM, growth, name, PID, or process age. Supported column headers are also clickable.
 4. Select one or more quick filters; active filters combine with AND. `All` clears every quick filter.
 5. Use `Compact` for the main cleanup columns, or `Advanced` when you also need Parent/Path/Command Line columns.
-6. Select a row to inspect the bottom detail panel. Path, Command Line, CWD, and Virtual Memory are shown there in Compact mode.
+6. Column headers stay visible as you scroll. Selecting a row loads its working directory on demand. Path, Command Line, CWD, and Virtual Memory are shown there in Compact mode.
 7. Drag the splitter between the process list and detail panel to resize both areas.
 8. Check `Local Web` before terminating a process. This can reveal WebUIs or dev servers opened by that PID.
 9. Click a `Local Web` table entry to open its candidate URL. If a process has multiple ports, the table still shows the primary URL and the detail panel lists every URL.
@@ -534,7 +534,7 @@ RunScope tries multiple non-fatal VRAM sources:
 
 1. Dynamic NVML loading from `nvml.dll`
 2. Windows GPU Process Memory performance counters
-3. `nvidia-smi` fallback:
+3. Run `nvidia-smi` only when NVML fails and Windows GPU counters provide no data:
 
 ```powershell
 nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv,noheader,nounits

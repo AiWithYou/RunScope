@@ -112,7 +112,7 @@ pub fn execute(command: Command) -> anyhow::Result<()> {
         } => {
             let settings = Settings::load_or_default(&Settings::default_path())?;
             if let Some(pid) = pid {
-                let snapshot = ProcessCollector::default().collect(&settings, false)?;
+                let snapshot = ProcessCollector::default().collect(&settings, false, false)?;
                 config.mode = CaptureMode::Tree {
                     root: root_for_pid(&snapshot, pid)?,
                 };

@@ -134,7 +134,7 @@ fn record(
                 return Ok("duration reached".into());
             }
             let collecting = Instant::now();
-            let snapshot = collector.collect(&settings, true)?;
+            let snapshot = collector.collect(&settings, true, header.config.include_sensitive)?;
             let collection_ms = collecting.elapsed().as_millis().min(u64::MAX as u128) as u64;
             let frame = tracker.sample(
                 snapshot,

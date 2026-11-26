@@ -40,10 +40,17 @@ pub fn optional_bytes_with_delta_mb_text(bytes: Option<u64>, delta: Option<i64>)
 }
 
 pub fn age_text(start_time: Option<std::time::SystemTime>) -> String {
+    age_text_at(start_time, std::time::SystemTime::now())
+}
+
+pub fn age_text_at(
+    start_time: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
+) -> String {
     let Some(start_time) = start_time else {
         return String::new();
     };
-    let Ok(elapsed) = std::time::SystemTime::now().duration_since(start_time) else {
+    let Ok(elapsed) = now.duration_since(start_time) else {
         return String::new();
     };
 

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
@@ -9,6 +10,10 @@ use crate::model::GpuProcessType;
 use crate::services::command_timeout;
 
 pub fn collect_vram_by_pid() -> anyhow::Result<HashMap<u32, VramUsage>> {
+    static MISSING: AtomicBool = AtomicBool::new(false);
+    if MISSING.load(Ordering::Relaxed) {
+        bail!("nvidia-smi not found");
+    }
     let mut command = Command::new("nvidia-smi");
     command.args([
         "--query-compute-apps=pid,used_gpu_memory",
@@ -19,6 +24,15 @@ pub fn collect_vram_by_pid() -> anyhow::Result<HashMap<u32, VramUsage>> {
         "nvidia-smi",
         Duration::from_millis(2500),
     )
+    .inspect_err(|error| {
+        if error.to_string() == "failed to start nvidia-smi"
+            && error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            MISSING.store(true, Ordering::Relaxed);
+        }
+    })
     .context("failed to run nvidia-smi")?;
 
     if !output.status.success() {

@@ -51,9 +51,8 @@ pub fn draw(ctx: &egui::Context, app: &mut WatcherApp) {
                     });
                 });
         });
-    app.show_settings = open;
-    if !open && app.settings_dirty {
-        app.save_settings_from_editor();
+    if !open {
+        app.close_settings_window();
     }
 }
 
@@ -115,7 +114,7 @@ fn draw_general(ui: &mut egui::Ui, app: &mut WatcherApp) -> bool {
                 if sort != app.sort {
                     app.sort = sort;
                     app.settings.default_sort = sort.as_settings_value().to_string();
-                    crate::app::sort_processes(&mut app.processes, app.sort);
+                    app.resort();
                 }
             });
 
@@ -208,42 +207,47 @@ fn draw_filters(ui: &mut egui::Ui, app: &mut WatcherApp) -> bool {
 }
 
 fn draw_protection(ui: &mut egui::Ui, app: &mut WatcherApp) -> bool {
-    let before = app.protected_process_names_text.clone();
+    let mut changed = false;
     egui::CollapsingHeader::new("Protection")
         .default_open(false)
         .show(ui, |ui| {
             ui.label("Additional protected process names");
             ui.small("Built-in Windows critical process protection cannot be disabled.");
-            ui.add(
-                egui::TextEdit::multiline(&mut app.protected_process_names_text)
-                    .desired_rows(10)
-                    .code_editor(),
-            );
+            changed |= ui
+                .add(
+                    egui::TextEdit::multiline(&mut app.protected_process_names_text)
+                        .desired_rows(10)
+                        .code_editor(),
+                )
+                .changed();
         });
-    before != app.protected_process_names_text
+    changed
 }
 
 fn draw_keywords(ui: &mut egui::Ui, app: &mut WatcherApp) -> bool {
-    let before_python = app.python_keywords_text.clone();
-    let before_codex = app.codex_root_keywords_text.clone();
+    let mut changed = false;
     egui::CollapsingHeader::new("Keywords")
         .default_open(false)
         .show(ui, |ui| {
             ui.label("Python keywords");
-            ui.add(
-                egui::TextEdit::multiline(&mut app.python_keywords_text)
-                    .desired_rows(8)
-                    .code_editor(),
-            );
+            changed |= ui
+                .add(
+                    egui::TextEdit::multiline(&mut app.python_keywords_text)
+                        .desired_rows(8)
+                        .code_editor(),
+                )
+                .changed();
 
             ui.label("Codex/Claude/Terminal root keywords");
-            ui.add(
-                egui::TextEdit::multiline(&mut app.codex_root_keywords_text)
-                    .desired_rows(8)
-                    .code_editor(),
-            );
+            changed |= ui
+                .add(
+                    egui::TextEdit::multiline(&mut app.codex_root_keywords_text)
+                        .desired_rows(8)
+                        .code_editor(),
+                )
+                .changed();
         });
-    before_python != app.python_keywords_text || before_codex != app.codex_root_keywords_text
+    changed
 }
 
 fn draw_about(ui: &mut egui::Ui) {

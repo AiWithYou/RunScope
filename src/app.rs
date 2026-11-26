@@ -1,4 +1,5 @@
 use crate::collectors::process_collector;
+use crate::model::contains_lowercase;
 use crate::model::{ProcessInfo, ProcessSnapshot, SnapshotState, SortPreset};
 use crate::services::process_identity;
 use crate::settings::{Settings, TableView};
@@ -13,6 +14,10 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
+use std::{
+    cell::{OnceCell, RefCell},
+    rc::Rc,
+};
 
 type LoadResult = anyhow::Result<(ProcessSnapshot, Settings)>;
 
@@ -24,10 +29,20 @@ struct LoadRequest {
 
 static LOAD_WORKER: OnceLock<Result<mpsc::SyncSender<LoadRequest>, String>> = OnceLock::new();
 
+#[derive(PartialEq)]
+struct FilterKey {
+    sort: SortPreset,
+    enabled: [bool; 8],
+    thresholds: [u64; 2],
+}
+
 pub struct WatcherApp {
     pub settings: Settings,
     pub settings_path: PathBuf,
-    pub processes: Vec<ProcessInfo>,
+    processes: Vec<ProcessInfo>,
+    pid_indices: OnceCell<HashMap<u32, usize>>,
+    view_cache: RefCell<Option<(FilterKey, Rc<VisibleProcessView>)>>,
+    query_cache: RefCell<(String, SearchQuery)>,
     pub sort: SortPreset,
     pub search: String,
     pub status: String,
@@ -126,6 +141,9 @@ impl Default for WatcherApp {
             settings,
             settings_path,
             processes: Vec::new(),
+            pid_indices: Default::default(),
+            view_cache: Default::default(),
+            query_cache: Default::default(),
             sort,
             search: String::new(),
             status,
@@ -176,13 +194,19 @@ fn load_worker() -> anyhow::Result<&'static mpsc::SyncSender<LoadRequest>> {
         .map_err(|error| anyhow!("failed to start snapshot worker: {error}"))
 }
 
-impl eframe::App for WatcherApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl WatcherApp {
+    pub fn update(
+        &mut self,
+        ctx: &egui::Context,
+        recorder_open: &mut bool,
+        recording: bool,
+        stop: &mut bool,
+    ) {
         self.poll_screenshot_result();
-        self.handle_keyboard_shortcuts(ctx);
+        self.handle_keyboard_shortcuts(ctx, recorder_open);
         self.poll_load();
         self.maybe_auto_refresh(ctx);
-        ui::draw(ctx, self);
+        ui::draw(ctx, self, recorder_open, recording, stop);
         self.maybe_add_screenshot_callback(ctx);
     }
 }
@@ -231,7 +255,7 @@ impl WatcherApp {
     pub fn set_sort(&mut self, sort: SortPreset) {
         self.sort = sort;
         self.settings.default_sort = sort.as_settings_value().to_string();
-        sort_processes(&mut self.processes, self.sort);
+        self.resort();
         self.scroll_selection_into_view();
         self.save_settings_quietly();
     }
@@ -248,42 +272,87 @@ impl WatcherApp {
     }
 
     pub fn visible_process_indices(&self) -> Vec<usize> {
-        self.visible_process_view().indices
+        self.visible_process_view().indices.clone()
     }
 
-    pub fn visible_process_view(&self) -> VisibleProcessView {
-        let query = SearchQuery::parse(&self.search);
+    pub fn processes(&self) -> &[ProcessInfo] {
+        &self.processes
+    }
+
+    pub fn index_of(&self, pid: u32) -> Option<usize> {
+        self.pid_indices
+            .get_or_init(|| {
+                self.processes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (p.pid, i))
+                    .collect()
+            })
+            .get(&pid)
+            .copied()
+    }
+
+    pub fn resort(&mut self) {
+        sort_processes(&mut self.processes, self.sort);
+        self.pid_indices.take();
+        self.view_cache.get_mut().take();
+    }
+
+    pub fn visible_process_view(&self) -> Rc<VisibleProcessView> {
+        let settings = &self.settings;
+        let key = FilterKey {
+            sort: self.sort,
+            enabled: [
+                settings.show_system_processes,
+                settings.python_only,
+                settings.gpu_active_only,
+                settings.codex_related_only,
+                settings.local_web_only,
+                settings.heavy_ram_only,
+                settings.heavy_vram_only,
+                settings.memory_changed_only,
+            ],
+            thresholds: [
+                settings.heavy_ram_threshold_mb,
+                settings.heavy_vram_threshold_mb,
+            ],
+        };
+        let mut query = self.query_cache.borrow_mut();
+        if query.0 != self.search {
+            query.0.clone_from(&self.search);
+            query.1 = SearchQuery::parse(&self.search);
+        } else if let Some((old, view)) = &*self.view_cache.borrow() {
+            if *old == key {
+                return Rc::clone(view);
+            }
+        }
         let mut view = VisibleProcessView {
             indices: Vec::with_capacity(self.processes.len()),
             ..Default::default()
         };
         for (index, process) in self.processes.iter().enumerate() {
-            if !self.process_matches_filters(process, &query) {
+            if !self.process_matches_filters(process, &query.1) {
                 continue;
             }
             view.indices.push(index);
             view.stats.add(process);
         }
+        let view = Rc::new(view);
+        *self.view_cache.borrow_mut() = Some((key, Rc::clone(&view)));
         view
     }
 
     pub fn visible_process_stats(&self) -> VisibleProcessStats {
-        let query = SearchQuery::parse(&self.search);
-        let mut stats = VisibleProcessStats::default();
-        for process in &self.processes {
-            if self.process_matches_filters(process, &query) {
-                stats.add(process);
-            }
-        }
-        stats
+        self.visible_process_view().stats
     }
 
     pub fn selected_process(&self) -> Option<&ProcessInfo> {
-        let pid = self.selected_pid?;
-        let process = self.processes.iter().find(|process| process.pid == pid)?;
-        let query = SearchQuery::parse(&self.search);
-        self.process_matches_filters(process, &query)
-            .then_some(process)
+        let index = self.index_of(self.selected_pid?)?;
+        self.visible_process_view()
+            .indices
+            .binary_search(&index)
+            .ok()?;
+        self.processes.get(index)
     }
 
     pub fn selected_process_summary(&self) -> Option<String> {
@@ -422,7 +491,21 @@ impl WatcherApp {
         self.status = "Copied diagnostics.".to_string();
     }
 
+    pub fn ensure_cwd(&mut self, pid: u32) {
+        if let Some(index) = self.index_of(pid) {
+            let process = &mut self.processes[index];
+            if process.cwd_queried {
+                return;
+            }
+            process.cwd = process_collector::query_process_cwd(pid, process.start_time);
+            process.cwd_queried = true;
+        }
+    }
+
     pub fn copy_selected_json(&mut self, ctx: &egui::Context) {
+        if let Some(pid) = self.selected_pid {
+            self.ensure_cwd(pid);
+        }
         let Some(process) = self.selected_process().cloned() else {
             self.status = "No process selected.".to_string();
             return;
@@ -579,6 +662,9 @@ impl WatcherApp {
     }
 
     pub fn open_selected_working_directory(&mut self) {
+        if let Some(pid) = self.selected_pid {
+            self.ensure_cwd(pid);
+        }
         let Some(process) = self.selected_process() else {
             self.status = "No process selected.".to_string();
             return;
@@ -656,6 +742,15 @@ impl WatcherApp {
         });
     }
 
+    fn fresh_action_process(&self, pid: u32) -> anyhow::Result<ProcessInfo> {
+        let mut process =
+            process_collector::collect_single_process_for_action(pid, &self.settings)?;
+        if let Some(loaded) = self.index_of(pid).map(|i| &self.processes[i]) {
+            enrich_action_process(&mut process, loaded);
+        }
+        Ok(process)
+    }
+
     fn selected_process_for_action(&mut self, label: &str) -> Option<ProcessInfo> {
         let Some(expected) = self.selected_process().cloned() else {
             self.status = "No process selected.".to_string();
@@ -666,24 +761,12 @@ impl WatcherApp {
             return None;
         }
 
-        let mut current_processes =
-            match process_collector::collect_processes_for_action(&self.settings) {
-                Ok(processes) => processes,
-                Err(error) => {
-                    self.status = format!("{label} pre-check failed: {error}");
-                    return None;
-                }
-            };
-        enrich_action_processes(&mut current_processes, &self.processes);
-        let Some(current) = current_processes
-            .into_iter()
-            .find(|candidate| candidate.pid == expected.pid)
-        else {
-            self.status = format!(
-                "PID {} no longer exists. Reload and try again.",
-                expected.pid
-            );
-            return None;
+        let current = match self.fresh_action_process(expected.pid) {
+            Ok(process) => process,
+            Err(error) => {
+                self.status = format!("{label} pre-check failed: {error}");
+                return None;
+            }
         };
         if let Err(error) = process_identity::ensure_same_process(&expected, &current) {
             self.status = error.to_string();
@@ -707,24 +790,12 @@ impl WatcherApp {
                     self.status = "No process selected.".to_string();
                     return;
                 };
-                let mut current_processes =
-                    match process_collector::collect_processes_for_action(&self.settings) {
-                        Ok(processes) => processes,
-                        Err(error) => {
-                            self.status = format!("Close pre-check failed: {error}");
-                            return;
-                        }
-                    };
-                enrich_action_processes(&mut current_processes, &self.processes);
-                let Some(current) = current_processes
-                    .iter()
-                    .find(|candidate| candidate.pid == process.pid)
-                else {
-                    self.status = format!(
-                        "PID {} no longer exists. Reload and try again.",
-                        process.pid
-                    );
-                    return;
+                let current = &match self.fresh_action_process(process.pid) {
+                    Ok(process) => process,
+                    Err(error) => {
+                        self.status = format!("Close pre-check failed: {error}");
+                        return;
+                    }
                 };
                 if let Err(error) = process_identity::ensure_same_process(process, current) {
                     self.status = error.to_string();
@@ -757,24 +828,12 @@ impl WatcherApp {
                     self.status = "No process selected.".to_string();
                     return;
                 };
-                let mut current_processes =
-                    match process_collector::collect_processes_for_action(&self.settings) {
-                        Ok(processes) => processes,
-                        Err(error) => {
-                            self.status = format!("Kill pre-check failed: {error}");
-                            return;
-                        }
-                    };
-                enrich_action_processes(&mut current_processes, &self.processes);
-                let Some(current) = current_processes
-                    .iter()
-                    .find(|candidate| candidate.pid == process.pid)
-                else {
-                    self.status = format!(
-                        "PID {} no longer exists. Reload and try again.",
-                        process.pid
-                    );
-                    return;
+                let current = &match self.fresh_action_process(process.pid) {
+                    Ok(process) => process,
+                    Err(error) => {
+                        self.status = format!("Kill pre-check failed: {error}");
+                        return;
+                    }
                 };
                 if let Err(error) = process_identity::ensure_same_process(process, current) {
                     self.status = error.to_string();
@@ -873,9 +932,20 @@ impl WatcherApp {
     }
 
     pub fn open_settings_window(&mut self) {
-        self.sync_settings_editor();
-        self.settings_dirty = false;
+        if self.show_settings {
+            return;
+        }
+        if !self.settings_dirty {
+            self.sync_settings_editor();
+        }
         self.show_settings = true;
+    }
+
+    pub fn close_settings_window(&mut self) {
+        self.show_settings = false;
+        if self.settings_dirty {
+            self.save_settings_from_editor();
+        }
     }
 
     pub fn mark_settings_dirty(&mut self) {
@@ -901,7 +971,7 @@ impl WatcherApp {
                 self.settings = settings;
                 self.sort = SortPreset::from_settings(&self.settings.default_sort);
                 self.reclassify_current_processes();
-                sort_processes(&mut self.processes, self.sort);
+                self.resort();
                 self.sync_settings_editor();
                 self.last_auto_refresh = Instant::now();
                 self.settings_dirty = false;
@@ -915,9 +985,10 @@ impl WatcherApp {
 
     pub fn reset_settings_to_default(&mut self) {
         self.settings = Settings::default();
+        self.settings_dirty = true;
         self.sort = SortPreset::from_settings(&self.settings.default_sort);
         self.reclassify_current_processes();
-        sort_processes(&mut self.processes, self.sort);
+        self.resort();
         self.sync_settings_editor();
         self.last_auto_refresh = Instant::now();
         if self.save_settings_quietly() {
@@ -947,10 +1018,8 @@ impl WatcherApp {
     }
 
     fn reclassify_current_processes(&mut self) {
+        self.view_cache.get_mut().take();
         crate::services::scope_detector::assign_scopes(&mut self.processes, &self.settings);
-        for process in &mut self.processes {
-            process.refresh_searchable_text();
-        }
         self.scroll_selection_into_view();
     }
 
@@ -990,11 +1059,8 @@ impl WatcherApp {
                 if !classification_settings_equal(&loaded_settings, &self.settings) {
                     crate::services::scope_detector::assign_scopes(&mut processes, &self.settings);
                 }
-                for process in &mut processes {
-                    process.refresh_searchable_text();
-                }
                 self.processes = processes;
-                sort_processes(&mut self.processes, self.sort);
+                self.resort();
                 self.last_updated = Some(SystemTime::now());
                 self.vram_status = snapshot.vram_status;
                 self.listener_status = snapshot.listener_status;
@@ -1153,7 +1219,7 @@ impl WatcherApp {
         true
     }
 
-    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
+    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, recorder_open: &mut bool) {
         if self.pending_action.is_some() {
             if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 self.cancel_pending_action();
@@ -1161,6 +1227,16 @@ impl WatcherApp {
             return;
         }
 
+        if self.show_settings || *recorder_open {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                if *recorder_open {
+                    *recorder_open = false;
+                } else {
+                    self.close_settings_window();
+                }
+            }
+            return;
+        }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
             self.start_load(ctx);
         }
@@ -1342,7 +1418,7 @@ impl SearchQuery {
     fn matches(&self, process: &ProcessInfo) -> bool {
         self.terms.iter().all(|term| {
             let matched = match term.field {
-                SearchField::Any => process.searchable_text_lower.contains(&term.value),
+                SearchField::Any => process.matches_any(&term.value),
                 SearchField::Pid => term.integer == Some(process.pid),
                 SearchField::Name => contains_lowercase(&process.name, &term.value),
                 SearchField::Scope => contains_lowercase(process.scope.as_str(), &term.value),
@@ -1369,9 +1445,10 @@ impl SearchQuery {
                     .local_endpoints
                     .iter()
                     .any(|endpoint| contains_lowercase(&endpoint.url, &term.value)),
-                SearchField::State => {
-                    contains_lowercase(process.snapshot_state.as_str(), &term.value)
-                }
+                SearchField::State => process
+                    .snapshot_state
+                    .as_str()
+                    .eq_ignore_ascii_case(&term.value),
                 SearchField::Ram => term
                     .numeric_mb
                     .is_some_and(|query| query.matches(process.ram_bytes)),
@@ -1445,20 +1522,6 @@ impl NumericMbQuery {
 fn parse_canonical_u32(value: &str) -> Option<u32> {
     let parsed = value.parse::<u32>().ok()?;
     (parsed.to_string() == value).then_some(parsed)
-}
-
-fn contains_lowercase(value: &str, lowercase_needle: &str) -> bool {
-    if lowercase_needle.is_empty() {
-        return true;
-    }
-    if value.is_ascii() && lowercase_needle.is_ascii() {
-        let needle = lowercase_needle.as_bytes();
-        return value
-            .as_bytes()
-            .windows(needle.len())
-            .any(|window| window.eq_ignore_ascii_case(needle));
-    }
-    value.to_lowercase().contains(lowercase_needle)
 }
 
 fn sanitize_tsv_field(value: &str) -> String {
@@ -1571,18 +1634,19 @@ fn enrich_action_processes(current: &mut [ProcessInfo], loaded: &[ProcessInfo]) 
         .map(|process| (process.pid, process))
         .collect::<HashMap<_, _>>();
     for process in current {
-        let Some(loaded) = loaded_by_pid
-            .get(&process.pid)
-            .copied()
-            .filter(|loaded| process_identity::same_process(loaded, process))
-        else {
+        let Some(loaded) = loaded_by_pid.get(&process.pid).copied() else {
             continue;
         };
+        enrich_action_process(process, loaded);
+    }
+}
+
+fn enrich_action_process(process: &mut ProcessInfo, loaded: &ProcessInfo) {
+    if process_identity::same_process(loaded, process) {
         process.gpu = loaded.gpu.clone();
         process.ram_delta_bytes = loaded.ram_delta_bytes;
         process.vram_delta_bytes = loaded.vram_delta_bytes;
         process.snapshot_state = loaded.snapshot_state;
-        process.refresh_searchable_text();
     }
 }
 
@@ -1828,16 +1892,34 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     fn process(pid: u32, name: &str, start_seconds: u64, ram_mb: u64) -> ProcessInfo {
-        let mut process = ProcessInfo {
+        ProcessInfo {
             pid,
             name: name.to_string(),
             exe_path: Some(format!(r"C:\Program Files\{name}")),
             start_time: Some(UNIX_EPOCH + Duration::from_secs(start_seconds)),
             ram_bytes: mb_to_bytes(ram_mb),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cached_view_tracks_direct_search_filter_and_order_changes() {
+        let mut app = WatcherApp {
+            processes: vec![process(2, "two", 10, 10), process(1, "one", 10, 20)],
+            ..Default::default()
         };
-        process.refresh_searchable_text();
-        process
+        let original = app.visible_process_view();
+        assert!(Rc::ptr_eq(&original, &app.visible_process_view()));
+        app.search.push_str("name:one");
+        assert_eq!(app.visible_process_view().indices, [1]);
+        app.settings.python_only = true;
+        assert!(app.visible_process_view().indices.is_empty());
+        app.settings.python_only = false;
+        assert_eq!(app.index_of(1), Some(1));
+        app.sort = SortPreset::PidAsc;
+        app.resort();
+        assert_eq!(app.index_of(1), Some(0));
+        assert_eq!(app.visible_process_view().indices, [0]);
     }
 
     #[test]
@@ -1938,6 +2020,51 @@ mod tests {
     }
 
     #[test]
+    fn reload_discards_cwd_and_allows_retry_for_the_same_process() {
+        let pid = std::process::id();
+        let fresh = ProcessInfo {
+            pid,
+            start_time: Some(process_identity::process_start_time(pid).unwrap()),
+            ..Default::default()
+        };
+        let mut app = WatcherApp {
+            processes: vec![fresh.clone()],
+            selected_pid: Some(pid),
+            ..Default::default()
+        };
+        app.resort();
+        for old_cwd in [Some("previous directory".into()), None] {
+            app.processes[0].cwd = old_cwd;
+            app.processes[0].cwd_queried = true;
+            let (sender, receiver) = mpsc::channel();
+            sender
+                .send(Ok((
+                    ProcessSnapshot {
+                        processes: vec![fresh.clone()],
+                        ..Default::default()
+                    },
+                    app.settings.clone(),
+                )))
+                .unwrap();
+            app.load_receiver = Some(receiver);
+            app.poll_load();
+            assert_eq!(app.selected_pid, Some(pid));
+            assert_eq!(app.processes[0].cwd, None);
+            assert!(!app.processes[0].cwd_queried);
+            app.ensure_cwd(pid);
+            assert!(app.processes[0].cwd_queried);
+            assert!(app.processes[0].cwd.is_some());
+        }
+    }
+
+    #[test]
+    fn quoted_search_can_cross_pid_and_name() {
+        let row = process(1234, "Python.exe", 100, 64);
+        assert!(SearchQuery::parse(r#""1234 python.exe""#).matches(&row));
+        assert!(!SearchQuery::parse(r#""1234 other.exe""#).matches(&row));
+    }
+
+    #[test]
     fn completed_load_reclassifies_when_detection_settings_changed() {
         let loaded_settings = Settings {
             protected_process_names: Vec::new(),
@@ -1971,9 +2098,7 @@ mod tests {
 
         assert!(!app.loading);
         assert!(!app.processes[0].python_related);
-        assert!(app.processes[0]
-            .searchable_text_lower
-            .contains("worker.exe"));
+        assert!(SearchQuery::parse("worker.exe").matches(&app.processes[0]));
     }
 
     #[test]
@@ -1985,7 +2110,6 @@ mod tests {
         process.snapshot_state = SnapshotState::Changed;
         process.local_endpoints =
             vec![ListeningEndpoint::new("127.0.0.1".to_string(), 7860, false)];
-        process.refresh_searchable_text();
 
         assert!(SearchQuery::parse(
             r#"name:python path:"program files" parent:code port:7860 ram:>1024 -cmd:test state:changed"#
@@ -2002,7 +2126,6 @@ mod tests {
     fn field_search_keeps_unicode_case_insensitive_matching() {
         let mut process = process(7, "ÄTool.exe", 100, 64);
         process.exe_path = Some(r"C:\ÄPP\ÄTool.exe".to_string());
-        process.refresh_searchable_text();
 
         assert!(SearchQuery::parse("name:ätool path:äpp").matches(&process));
     }
@@ -2012,7 +2135,6 @@ mod tests {
         let mut python = process(10, "python.exe", 100, 2048);
         python.python_related = true;
         python.local_endpoints = vec![ListeningEndpoint::new("127.0.0.1".to_string(), 7860, false)];
-        python.refresh_searchable_text();
         let node = process(20, "node.exe", 100, 512);
         let app = WatcherApp {
             processes: vec![python, node],
@@ -2132,5 +2254,357 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![3, 1, 2]
         );
+    }
+}
+
+#[cfg(test)]
+mod regression_state_settings {
+    use super::*;
+
+    fn states() -> [SnapshotState; 4] {
+        [
+            SnapshotState::Unavailable,
+            SnapshotState::New,
+            SnapshotState::Changed,
+            SnapshotState::Unchanged,
+        ]
+    }
+
+    fn process_in_state(state: SnapshotState) -> ProcessInfo {
+        ProcessInfo {
+            name: "python.exe".to_owned(),
+            snapshot_state: state,
+            ram_bytes: 2048 * 1024 * 1024,
+            ..Default::default()
+        }
+    }
+
+    // Keep these tests independent of settings files, collectors, and native windows.
+    fn settings_app() -> WatcherApp {
+        WatcherApp {
+            settings: Settings::default(),
+            settings_path: PathBuf::from("unused-in-pure-settings-test.json"),
+            processes: Vec::new(),
+            pid_indices: Default::default(),
+            view_cache: Default::default(),
+            query_cache: Default::default(),
+            sort: SortPreset::VramDesc,
+            search: String::new(),
+            status: String::new(),
+            vram_status: String::new(),
+            listener_status: String::new(),
+            timing_status: String::new(),
+            snapshot_delta: None,
+            last_updated: None,
+            loading: false,
+            selected_pid: None,
+            pending_action: None,
+            show_settings: false,
+            detail_panel_height: 240.0,
+            protected_process_names_text: String::new(),
+            python_keywords_text: String::new(),
+            codex_root_keywords_text: String::new(),
+            focus_search_requested: false,
+            settings_dirty: false,
+            load_receiver: None,
+            last_auto_refresh: Instant::now(),
+            scheduled_reload_at: None,
+            table_scroll_request: None,
+            screenshot_path: None,
+            screenshot_receiver: None,
+        }
+    }
+
+    fn put_editor_drafts(app: &mut WatcherApp) {
+        app.protected_process_names_text = "important.exe\nsecond.exe".to_owned();
+        app.python_keywords_text = "python\ncustom-python-keyword".to_owned();
+        app.codex_root_keywords_text = "terminal\ncustom-root".to_owned();
+    }
+
+    fn editor_texts(app: &WatcherApp) -> (String, String, String) {
+        (
+            app.protected_process_names_text.clone(),
+            app.python_keywords_text.clone(),
+            app.codex_root_keywords_text.clone(),
+        )
+    }
+
+    #[test]
+    fn exact_state_label_matrix_excludes_other_states() {
+        for requested in states() {
+            let expression = format!("state:\"{}\"", requested.as_str());
+            let query = SearchQuery::parse(&expression);
+            for actual in states() {
+                assert_eq!(
+                    query.matches(&process_in_state(actual)),
+                    requested == actual,
+                    "{expression} against {actual:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn state_names_and_fields_are_case_insensitive_and_allow_quotes() {
+        for expression in [
+            "STATE:CHANGED",
+            "state:ChAnGeD",
+            "state:\"changed\"",
+            "StAtE:\"cHaNgEd\"",
+        ] {
+            for actual in states() {
+                assert_eq!(
+                    SearchQuery::parse(expression).matches(&process_in_state(actual)),
+                    actual == SnapshotState::Changed,
+                    "{expression} against {actual:?}"
+                );
+            }
+        }
+        assert!(SearchQuery::parse("STATE:\"NO BASELINE\"")
+            .matches(&process_in_state(SnapshotState::Unavailable)));
+    }
+
+    #[test]
+    fn negated_state_label_matrix_excludes_only_the_requested_state() {
+        for requested in states() {
+            let expression = format!("-state:\"{}\"", requested.as_str());
+            for actual in states() {
+                assert_eq!(
+                    SearchQuery::parse(&expression).matches(&process_in_state(actual)),
+                    requested != actual,
+                    "{expression} against {actual:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_and_unknown_state_values_do_not_match() {
+        for value in ["change", "changedx", "unknown", "unavailable", "no", "n"] {
+            for actual in states() {
+                let process = process_in_state(actual);
+                assert!(
+                    !SearchQuery::parse(&format!("state:{value}")).matches(&process),
+                    "state:{value} must not match {actual:?}"
+                );
+                assert!(SearchQuery::parse(&format!("-state:{value}")).matches(&process));
+            }
+        }
+    }
+
+    #[test]
+    fn empty_state_terms_keep_existing_no_constraint_behavior() {
+        for expression in ["state:", "-state:", "state:\"\"", "-state:\"\"", "STATE:"] {
+            for actual in states() {
+                assert!(SearchQuery::parse(expression).matches(&process_in_state(actual)));
+            }
+        }
+    }
+
+    #[test]
+    fn state_conditions_preserve_conjunctions_and_other_fields() {
+        let changed = process_in_state(SnapshotState::Changed);
+        let unchanged = process_in_state(SnapshotState::Unchanged);
+        let combined = SearchQuery::parse("name:PYTHON ram:>1024 -cmd:test state:changed");
+        assert!(combined.matches(&changed));
+        assert!(!combined.matches(&unchanged));
+        for actual in states() {
+            assert!(!SearchQuery::parse("state:changed state:unchanged")
+                .matches(&process_in_state(actual)));
+        }
+        assert!(!SearchQuery::parse("name:node state:changed").matches(&changed));
+    }
+
+    #[test]
+    fn unqualified_text_search_keeps_substring_behavior() {
+        let query = SearchQuery::parse("changed");
+        assert!(query.matches(&process_in_state(SnapshotState::Changed)));
+        assert!(query.matches(&process_in_state(SnapshotState::Unchanged)));
+    }
+
+    #[test]
+    fn closed_clean_settings_sync_all_editor_texts() {
+        let mut app = settings_app();
+        put_editor_drafts(&mut app);
+        app.settings.protected_process_names = vec!["saved.exe".to_owned()];
+        app.settings.python_keywords = vec!["saved-python".to_owned()];
+        app.settings.codex_root_keywords = vec!["saved-root".to_owned()];
+        let settings_before = app.settings.clone();
+        app.open_settings_window();
+        assert_eq!(
+            editor_texts(&app),
+            (
+                "saved.exe".into(),
+                "saved-python".into(),
+                "saved-root".into()
+            )
+        );
+        assert!(app.show_settings);
+        assert!(!app.settings_dirty);
+        assert_eq!(app.settings, settings_before);
+    }
+
+    #[test]
+    fn already_open_dirty_settings_preserve_all_drafts_and_flags() {
+        let mut app = settings_app();
+        app.open_settings_window();
+        put_editor_drafts(&mut app);
+        app.mark_settings_dirty();
+        app.settings.heavy_ram_threshold_mb = 3072;
+        app.settings.python_only = true;
+        let drafts = editor_texts(&app);
+        let settings_before = app.settings.clone();
+        app.open_settings_window();
+        assert_eq!(editor_texts(&app), drafts);
+        assert_eq!(app.settings, settings_before);
+        assert!(app.show_settings);
+        assert!(app.settings_dirty);
+    }
+
+    #[test]
+    fn already_open_clean_settings_are_not_reinitialized() {
+        let mut app = settings_app();
+        app.open_settings_window();
+        let drafts = editor_texts(&app);
+        app.settings.python_keywords = vec!["external-setting-change".to_owned()];
+        let settings_before = app.settings.clone();
+        app.open_settings_window();
+        assert_eq!(editor_texts(&app), drafts);
+        assert_eq!(app.settings, settings_before);
+        assert!(app.show_settings);
+        assert!(!app.settings_dirty);
+    }
+
+    #[test]
+    fn closed_dirty_settings_preserve_drafts_and_save_retry_flag() {
+        let mut app = settings_app();
+        put_editor_drafts(&mut app);
+        // Closing the editor before a failed save leaves this state.
+        app.show_settings = false;
+        app.settings_dirty = true;
+        app.status = "Failed to save settings.json: synthetic error".to_owned();
+        let drafts = editor_texts(&app);
+        let settings_before = app.settings.clone();
+        let status_before = app.status.clone();
+        app.open_settings_window();
+        assert_eq!(editor_texts(&app), drafts);
+        assert_eq!(app.settings, settings_before);
+        assert_eq!(app.status, status_before);
+        assert!(app.show_settings);
+        assert!(app.settings_dirty, "closing again must retry saving");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clean_reset_save_failure_retains_unsaved_defaults() {
+        use std::io::Read;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let mut app = settings_app();
+        app.settings.python_only = true;
+        app.settings.protected_process_names = vec!["saved.exe".to_owned()];
+        app.settings.python_keywords = vec!["saved-python".to_owned()];
+        app.settings.codex_root_keywords = vec!["saved-root".to_owned()];
+        app.open_settings_window();
+        assert!(!app.settings_dirty);
+
+        let unique = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("current time")
+            .as_nanos();
+        let fixture_root = std::env::var_os("RUNSCOPE_REVIEW_FIXTURES")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let directory = fixture_root.join(format!(
+            "runscope-reset-failure-{}-{unique}",
+            std::process::id()
+        ));
+        assert!(!directory.exists());
+        std::fs::create_dir_all(&directory).expect("create dedicated test fixture");
+        app.settings_path = directory.join("settings.json");
+        app.settings
+            .save(&app.settings_path)
+            .expect("save original fixture");
+        let original = app.settings.clone();
+        let mut lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&app.settings_path)
+            .expect("lock only the generated settings fixture");
+
+        app.reset_settings_to_default();
+        assert!(app.status.starts_with("Failed to save settings.json:"));
+        assert_eq!(app.settings, Settings::default());
+        let mut unchanged_json = String::new();
+        lock.read_to_string(&mut unchanged_json)
+            .expect("read locked original");
+        assert_eq!(
+            serde_json::from_str::<Settings>(&unchanged_json).unwrap(),
+            original
+        );
+        drop(lock);
+        assert!(
+            app.settings_dirty,
+            "closing must retry the failed reset save"
+        );
+        let defaults = editor_texts(&app);
+        assert_eq!(
+            defaults.0,
+            lines_from_vec(&app.settings.protected_process_names)
+        );
+        assert_eq!(defaults.1, lines_from_vec(&app.settings.python_keywords));
+        assert_eq!(
+            defaults.2,
+            lines_from_vec(&app.settings.codex_root_keywords)
+        );
+
+        app.show_settings = false;
+        app.open_settings_window();
+        assert_eq!(editor_texts(&app), defaults);
+        assert!(app.settings_dirty);
+        assert!(app.status.starts_with("Failed to save settings.json:"));
+        app.show_settings = false;
+        app.save_settings_from_editor();
+        assert!(!app.settings_dirty);
+        assert_eq!(app.status, "Settings saved.");
+        assert_eq!(
+            Settings::load_or_default(&app.settings_path).unwrap(),
+            Settings::default()
+        );
+
+        // A reset that saves immediately must still finish clean.
+        app.settings.python_only = true;
+        app.reset_settings_to_default();
+        assert!(!app.settings_dirty);
+        assert_eq!(app.status, "Settings reset to defaults.");
+        assert_eq!(
+            Settings::load_or_default(&app.settings_path).unwrap(),
+            Settings::default()
+        );
+        // Leave the uniquely named fixture available for inspection; no user file is touched.
+    }
+
+    #[test]
+    fn reopening_after_successful_save_syncs_current_settings() {
+        let mut app = settings_app();
+        app.open_settings_window();
+        put_editor_drafts(&mut app);
+        // Simulate the state after a successful save without filesystem I/O.
+        app.settings.protected_process_names = vec!["saved-later.exe".to_owned()];
+        app.settings.python_keywords = vec!["saved-later-python".to_owned()];
+        app.settings.codex_root_keywords = vec!["saved-later-root".to_owned()];
+        app.settings_dirty = false;
+        app.show_settings = false;
+        app.open_settings_window();
+        assert_eq!(
+            editor_texts(&app),
+            (
+                "saved-later.exe".into(),
+                "saved-later-python".into(),
+                "saved-later-root".into()
+            )
+        );
+        assert!(app.show_settings);
+        assert!(!app.settings_dirty);
     }
 }

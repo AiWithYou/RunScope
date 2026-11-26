@@ -16,7 +16,7 @@ pub fn install_japanese_fonts(ctx: &egui::Context) {
             .families
             .entry(family)
             .or_default()
-            .insert(0, "runscope_japanese".to_string());
+            .push("runscope_japanese".to_string());
     }
 
     ctx.set_fonts(fonts);
