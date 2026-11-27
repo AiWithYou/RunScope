@@ -1,12 +1,14 @@
 # RunScope 2 — AI作業の記録とプロセス整理
 
+[GitHubトップ README](README.md) / [English](README.md#runscope-english)
+
 **Windows向けの軽量プロセスインスペクター + 明示的に開始するフライトレコーダー。**
 通常起動は従来どおり手動ロードです。v2では「止まった後に何も分からない」を減らすため、
 対象プロセスと子プロセスのRAM・既知VRAM・CPU・I/Oを時系列で記録できます。
 
 ## v2.0.0の追加機能
 
-- **Flight recorder**：AIワークロード候補、選択プロセスツリー、全プロセスから選択。
+- **Flight Recorder**：AIワークロード候補、選択プロセスツリー、全プロセスから選択。
 - **PID再利用を分離**：プロセス作成時刻まで照合し、親が消えた後も既知の子を継続追跡。
 - **終了前の観測値**：消失イベントに直前の値を残す。正常終了・クラッシュは断定しない。
 - **JSONL / JSON / HTML**：全記録と上限付きサマリー。途中で切れた末尾からの復旧に対応。
@@ -18,8 +20,8 @@
 
 ### まず使う
 
-**Load / Reload → 対象を選択 → Flight recorder → Selected process tree → Start recording**。
-問題を再現した後に **Stop and write reports**。**Open HTML report** で履歴を確認します。
+**Load / Reload → 対象を選択 → Flight Recorder → Selected process tree → Start recording**。
+問題を再現したら上部ツールバーの **Stop** またはレコーダー画面の **Stop and write reports** で停止します。**Open HTML report** で履歴を確認します。
 レコーダー画面を閉じても記録は継続し、アプリを閉じると停止・保存します。
 
 ```powershell
@@ -31,11 +33,7 @@
 `N/A` / `null` は不明値で、ゼロとは区別します。GPU使用率や終了コードは取得しません。
 既存の設定、検索、Local Web、Close / Kill / Kill Treeの確認・保護は維持しています。
 
----
-
 ## Process inspector / 従来機能
-
-[GitHubトップ README](README.md) / [English](README.md#runscope-english)
 
 Windows向けの軽量RAM/VRAMプロセスインスペクターです。
 
@@ -72,13 +70,14 @@ Windowsの警告が出る場合があります。これは個人ビルドの未�
 ## 主な機能
 
 - `Load / Reload` による手動スナップショット取得
+- 上部ツールバーの `Flight Recorder` で録画設定を開き、録画中は同じツールバーの `Stop` で停止
 - 任意のAuto refresh、デフォルトOFF
 - 前回スナップショットとの差分（New / Changed / Exited、RAM / VRAM増減）
 - RAM表示、既知VRAM表示、表示中プロセスの合計値
 - `http://127.0.0.1:7860` のようなローカルTCP待ち受けURL候補の表示
 - テーブル上の `Local Web` クリックでブラウザ起動、右クリックでURLコピー
 - Compact / Advanced テーブル表示切り替え
-- 1000件以上でも軽くスクロールできる表示範囲のみのテーブル描画
+- 表示行と検索結果をキャッシュし、画面内の行だけを描画。列見出しは上部に固定し、横スクロールに連動してソート方向（`▲` / `▼`）を表示
 - プロセス一覧と下部詳細パネルの高さをドラッグで変更
 - 親PIDと親プロセス名の表示
 - プロセス年齢、実行ファイルパス、コマンドライン、CWD、仮想メモリの詳細表示
@@ -92,7 +91,7 @@ Windowsの警告が出る場合があります。これは個人ビルドの未�
 - 詳細パネルからEXE/CWDを開く、親・子プロセスへ移動、summary/JSONコピー
 - `Close` / `Kill` / `Kill Tree` 前の対象PID、RAM/VRAM合計、Local Web数の確認
 - 編集可能な追加保護リストに加え、解除不能なWindows重要プロセス保護
-- ライト/ダークテーマに追従する選択表示
+- ライト/ダークテーマに追従する選択表示と Scope バッジ
 - collector別所要時間と詳細な `--self-check`
 - `Settings` 画面から設定編集、リセット、`settings.json` を開く/再読み込み。閉じると未保存変更を自動保存
 
@@ -153,7 +152,7 @@ GitHub ActionsでもWindows上で `dist\RunScope.exe`、`dist\RunScope-windows-x
 3. SortからRAM、VRAM、増加量、名前、PID、年齢で並び替えます。対応する列見出しもクリックできます。
 4. Quick filterを1つ以上選び、AND条件で絞り込みます。`All` は全Quick filterを解除します。
 5. `Compact` では主要列だけ、`Advanced` ではParent/Path/Command Lineも含めて確認できます。
-6. 列見出しは縦スクロール中も固定されます。行を選択すると対象 PID の CWD を取得します。Path、Command Line、CWD、Virtual Memoryは詳細パネルに表示されます。
+6. 列見出しは縦スクロール中も上部に残り、横スクロールでは列と一緒に移動します。増加量順では `Δ RAM MB ▼` または `Δ VRAM MB ▼` と表示します。行選択や `Copy CWD` / `Open CWD` / `Selected as JSON` の操作時に、対象の作業フォルダ（CWD）を必要に応じて取得します。Path、Command Line、CWD、Virtual Memoryは詳細パネルに表示されます。
 7. プロセス一覧と詳細パネルの境界をドラッグすると、一覧と詳細の高さを変更できます。
 8. 終了前に `Local Web` を確認します。そのPIDが開いているWebUIや開発サーバー候補を見つけられます。
 9. `Local Web` 列のリンクをクリックして候補URLを開けます。複数ポートがある場合もprimary URLを表示し、詳細パネルに全URLを表示します。
@@ -162,6 +161,7 @@ GitHub ActionsでもWindows上で `dist\RunScope.exe`、`dist\RunScope-windows-x
 12. 対象を確認してから `Close`、`Kill`、`Kill Tree` を使います。
 13. 上部の `Copy` から表示中テーブルをExcel等へ貼れるTSVとしてコピーできます。
 14. 詳細設定は `Settings` から変更できます。
+15. 時系列で調べるときは上部の `Flight Recorder` で対象を選んで録画を開始し、同じツールバーの `Stop` で停止します。
 
 ## 表示列
 
@@ -207,15 +207,15 @@ Path、Command Line、CWD、Virtual MemoryはCompactでは下部詳細パネル�
 - `Ctrl+C`: 選択中プロセスのsummaryをコピー
 - `Ctrl+Shift+C`: 表示中テーブルをTSVでコピー
 - `Delete`: 選択中プロセスのKill確認を開く。保護対象プロセスでは無効です。
-- `Escape`: Searchを解除。Searchが空ならQuick filterを全解除
+- `Escape`: 終了確認、`Flight Recorder`、`Settings` の順に、開いているものを1つ閉じます。これらの表示中は背後のテーブルショートカットを無効にします。通常時はSearchを解除し、Searchが空ならQuick filterを全解除します。
 
 ## VRAM取得
 
 RunScopeは、失敗してもアプリを落とさない形で複数のVRAM取得元を試します。
 
-1. `nvml.dll` の動的ロード
-2. Windows GPU Process Memoryパフォーマンスカウンター
-3. NVML がエラーになり Windows GPU counters でも取得できない場合のみ `nvidia-smi` を実行します。
+1. `nvml.dll` を動的にロードし、初期化済みのNVMLセッションを再利用します。DLLが見つからなければ以後のロードを省きます。
+2. ネイティブPDHでWindows GPU Process Memoryパフォーマンスカウンターを読み取ります。
+3. NVML がエラーになり Windows GPU counters でも取得できない場合のみ `nvidia-smi` を実行します。コマンドが見つからなければ以後の実行を省きます。
 
 ```powershell
 nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv,noheader,nounits
@@ -255,6 +255,8 @@ RunScopeはWindowsのTCPテーブルから、PIDごとの待ち受けポート�
 - `fontdrvhost.exe`
 - `Memory Compression`
 - `Secure System`
+
+単体の `Close` / `Kill` の確認時は対象PIDだけを再検証し、`Kill Tree` では子孫も検証します。
 
 さらに、既定の追加保護名として `dwm.exe` と `explorer.exe` を設定しています。追加保護名はSettingsで編集できます。保護対象プロセスはRunScopeから終了できません。またKill時は、開いたプロセスhandleから開始時刻と実行ファイルを再確認してから、その同じhandleを終了します。
 
@@ -332,12 +334,18 @@ GUIを起動しない診断:
 .\dist\RunScope.exe --self-check
 ```
 
+任意で、ビルドした実行ファイルの録画とログ復旧を確認できます。
+
+```powershell
+python .\scripts\smoke_recording.py .\dist\RunScope.exe
+```
+
 ## 制限
 
 - Windows専用のデスクトップアプリです。
 - NVIDIA VRAM表示は、NVML、Windows GPU counters、または `nvidia-smi` の利用可否に依存します。
 - `Local Web` はTCP LISTENソケットから作る候補URLであり、HTTP endpointとして検証済みではありません。
-- CPU・I/Oの時系列取得はv2のFlight recorderで使用できます。通常の一覧は手動スナップショットです。
+- CPU・I/Oの時系列取得はv2のFlight Recorderで使用できます。通常の一覧は手動スナップショットです。
 - プロセス情報はスナップショット方式です。最新状態を見るには `Load / Reload` を押してください。
 
 ## ライセンス

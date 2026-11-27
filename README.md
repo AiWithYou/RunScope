@@ -1,12 +1,14 @@
 # RunScope 2 — AI作業の記録とプロセス整理
 
+[日本語](#runscope-2--ai作業の記録とプロセス整理) / [English](#runscope-english) / [日本語 standalone](README.ja.md)
+
 **Windows向けの軽量プロセスインスペクター + 明示的に開始するフライトレコーダー。**
 通常起動は従来どおり手動ロードです。v2では「止まった後に何も分からない」を減らすため、
 対象プロセスと子プロセスのRAM・既知VRAM・CPU・I/Oを時系列で記録できます。
 
 ## v2.0.0の追加機能
 
-- **Flight recorder**：AIワークロード候補、選択プロセスツリー、全プロセスから選択。
+- **Flight Recorder**：AIワークロード候補、選択プロセスツリー、全プロセスから選択。
 - **PID再利用を分離**：プロセス作成時刻まで照合し、親が消えた後も既知の子を継続追跡。
 - **終了前の観測値**：消失イベントに直前の値を残す。正常終了・クラッシュは断定しない。
 - **JSONL / JSON / HTML**：全記録と上限付きサマリー。途中で切れた末尾からの復旧に対応。
@@ -18,8 +20,8 @@
 
 ### まず使う
 
-**Load / Reload → 対象を選択 → Flight recorder → Selected process tree → Start recording**。
-問題を再現した後に **Stop and write reports**。**Open HTML report** で履歴を確認します。
+**Load / Reload → 対象を選択 → Flight Recorder → Selected process tree → Start recording**。
+問題を再現したら上部ツールバーの **Stop** またはレコーダー画面の **Stop and write reports** で停止します。**Open HTML report** で履歴を確認します。
 レコーダー画面を閉じても記録は継続し、アプリを閉じると停止・保存します。
 
 ```powershell
@@ -31,11 +33,7 @@
 `N/A` / `null` は不明値で、ゼロとは区別します。GPU使用率や終了コードは取得しません。
 既存の設定、検索、Local Web、Close / Kill / Kill Treeの確認・保護は維持しています。
 
----
-
 ## Process inspector / 従来機能
-
-[日本語](#runscope-2--ai作業の記録とプロセス整理) / [English](#runscope-english) / [日本語 standalone](README.ja.md)
 
 Windows向けの軽量RAM/VRAMプロセスインスペクターです。
 
@@ -72,13 +70,14 @@ Windowsの警告が出る場合があります。これは個人ビルドの未�
 ## 主な機能
 
 - `Load / Reload` による手動スナップショット取得
+- 上部ツールバーの `Flight Recorder` で録画設定を開き、録画中は同じツールバーの `Stop` で停止
 - 任意のAuto refresh、デフォルトOFF
 - 前回スナップショットとの差分（New / Changed / Exited、RAM / VRAM増減）
 - RAM表示、既知VRAM表示、表示中プロセスの合計値
 - `http://127.0.0.1:7860` のようなローカルTCP待ち受けURL候補の表示
 - テーブル上の `Local Web` クリックでブラウザ起動、右クリックでURLコピー
 - Compact / Advanced テーブル表示切り替え
-- 1000件以上でも軽くスクロールできる表示範囲のみのテーブル描画
+- 表示行と検索結果をキャッシュし、画面内の行だけを描画。列見出しは上部に固定し、横スクロールに連動してソート方向（`▲` / `▼`）を表示
 - プロセス一覧と下部詳細パネルの高さをドラッグで変更
 - 親PIDと親プロセス名の表示
 - プロセス年齢、実行ファイルパス、コマンドライン、CWD、仮想メモリの詳細表示
@@ -92,7 +91,7 @@ Windowsの警告が出る場合があります。これは個人ビルドの未�
 - 詳細パネルからEXE/CWDを開く、親・子プロセスへ移動、summary/JSONコピー
 - `Close` / `Kill` / `Kill Tree` 前の対象PID、RAM/VRAM合計、Local Web数の確認
 - 編集可能な追加保護リストに加え、解除不能なWindows重要プロセス保護
-- ライト/ダークテーマに追従する選択表示
+- ライト/ダークテーマに追従する選択表示と Scope バッジ
 - collector別所要時間と詳細な `--self-check`
 - `Settings` 画面から設定編集、リセット、`settings.json` を開く/再読み込み。閉じると未保存変更を自動保存
 
@@ -153,7 +152,7 @@ GitHub ActionsでもWindows上で `dist\RunScope.exe`、`dist\RunScope-windows-x
 3. SortからRAM、VRAM、増加量、名前、PID、年齢で並び替えます。対応する列見出しもクリックできます。
 4. Quick filterを1つ以上選び、AND条件で絞り込みます。`All` は全Quick filterを解除します。
 5. `Compact` では主要列だけ、`Advanced` ではParent/Path/Command Lineも含めて確認できます。
-6. 列見出しは縦スクロール中も固定されます。行を選択すると対象 PID の CWD を取得します。Path、Command Line、CWD、Virtual Memoryは詳細パネルに表示されます。
+6. 列見出しは縦スクロール中も上部に残り、横スクロールでは列と一緒に移動します。増加量順では `Δ RAM MB ▼` または `Δ VRAM MB ▼` と表示します。行選択や `Copy CWD` / `Open CWD` / `Selected as JSON` の操作時に、対象の作業フォルダ（CWD）を必要に応じて取得します。Path、Command Line、CWD、Virtual Memoryは詳細パネルに表示されます。
 7. プロセス一覧と詳細パネルの境界をドラッグすると、一覧と詳細の高さを変更できます。
 8. 終了前に `Local Web` を確認します。そのPIDが開いているWebUIや開発サーバー候補を見つけられます。
 9. `Local Web` 列のリンクをクリックして候補URLを開けます。複数ポートがある場合もprimary URLを表示し、詳細パネルに全URLを表示します。
@@ -162,6 +161,7 @@ GitHub ActionsでもWindows上で `dist\RunScope.exe`、`dist\RunScope-windows-x
 12. 対象を確認してから `Close`、`Kill`、`Kill Tree` を使います。
 13. 上部の `Copy` から表示中テーブルをExcel等へ貼れるTSVとしてコピーできます。
 14. 詳細設定は `Settings` から変更できます。
+15. 時系列で調べるときは上部の `Flight Recorder` で対象を選んで録画を開始し、同じツールバーの `Stop` で停止します。
 
 ## 表示列
 
@@ -207,15 +207,15 @@ Path、Command Line、CWD、Virtual MemoryはCompactでは下部詳細パネル�
 - `Ctrl+C`: 選択中プロセスのsummaryをコピー
 - `Ctrl+Shift+C`: 表示中テーブルをTSVでコピー
 - `Delete`: 選択中プロセスのKill確認を開く。保護対象プロセスでは無効です。
-- `Escape`: Searchを解除。Searchが空ならQuick filterを全解除
+- `Escape`: 終了確認、`Flight Recorder`、`Settings` の順に、開いているものを1つ閉じます。これらの表示中は背後のテーブルショートカットを無効にします。通常時はSearchを解除し、Searchが空ならQuick filterを全解除します。
 
 ## VRAM取得
 
 RunScopeは、失敗してもアプリを落とさない形で複数のVRAM取得元を試します。
 
-1. `nvml.dll` の動的ロード
-2. Windows GPU Process Memoryパフォーマンスカウンター
-3. NVML がエラーになり Windows GPU counters でも取得できない場合のみ `nvidia-smi` を実行します。
+1. `nvml.dll` を動的にロードし、初期化済みのNVMLセッションを再利用します。DLLが見つからなければ以後のロードを省きます。
+2. ネイティブPDHでWindows GPU Process Memoryパフォーマンスカウンターを読み取ります。
+3. NVML がエラーになり Windows GPU counters でも取得できない場合のみ `nvidia-smi` を実行します。コマンドが見つからなければ以後の実行を省きます。
 
 ```powershell
 nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv,noheader,nounits
@@ -255,6 +255,8 @@ RunScopeはWindowsのTCPテーブルから、PIDごとの待ち受けポート�
 - `fontdrvhost.exe`
 - `Memory Compression`
 - `Secure System`
+
+単体の `Close` / `Kill` の確認時は対象PIDだけを再検証し、`Kill Tree` では子孫も検証します。
 
 さらに、既定の追加保護名として `dwm.exe` と `explorer.exe` を設定しています。追加保護名はSettingsで編集できます。保護対象プロセスはRunScopeから終了できません。またKill時は、開いたプロセスhandleから開始時刻と実行ファイルを再確認してから、その同じhandleを終了します。
 
@@ -332,12 +334,18 @@ GUIを起動しない診断:
 .\dist\RunScope.exe --self-check
 ```
 
+任意で、ビルドした実行ファイルの録画とログ復旧を確認できます。
+
+```powershell
+python .\scripts\smoke_recording.py .\dist\RunScope.exe
+```
+
 ## 制限
 
 - Windows専用のデスクトップアプリです。
 - NVIDIA VRAM表示は、NVML、Windows GPU counters、または `nvidia-smi` の利用可否に依存します。
 - `Local Web` はTCP LISTENソケットから作る候補URLであり、HTTP endpointとして検証済みではありません。
-- CPU・I/Oの時系列取得はv2のFlight recorderで使用できます。通常の一覧は手動スナップショットです。
+- CPU・I/Oの時系列取得はv2のFlight Recorderで使用できます。通常の一覧は手動スナップショットです。
 - プロセス情報はスナップショット方式です。最新状態を見るには `Load / Reload` を押してください。
 
 ## ライセンス
@@ -358,9 +366,23 @@ The app is intentionally manual by default. It does not collect process data on 
 
 ## Flight recorder (v2)
 
-Opt-in GUI and headless recording follows selected process trees or AI workload candidates.
+Opt-in GUI and headless recording follows selected process trees or AI workload candidates, or records all processes.
 RAM, known VRAM, CPU and process I/O are stored in a recoverable JSONL journal with offline
 JSON/HTML summaries. The inspector remains manual by default. See [the recording guide](docs/RECORDING.md).
+
+1. Press **Load / Reload**, select the target, then choose **Flight Recorder → Selected process tree → Start recording**.
+2. Reproduce the issue. Stop with **Stop** on the top toolbar or **Stop and write reports** in the recorder window. Closing the recorder window keeps recording. Exiting RunScope stops and saves the session.
+3. Choose **Open HTML report** to inspect the timeline.
+
+To record a PID or rebuild reports from its journal:
+
+```powershell
+.\RunScope.exe --record .\recordings --pid 12345 --duration 300 --interval 2
+.\RunScope.exe --report .\recordings\session-...\samples.jsonl
+```
+
+The GUI defaults to a 5-second interval and a 256 MiB journal limit. JSON and HTML summaries retain up to 600 recent aggregate points and 256 recent events. JSONL holds the full recorded history. `N/A` and `null` indicate unknown values. RunScope excludes command lines, executable paths, and working directories from recordings by default.
+
 Environment-specific process screenshots are intentionally omitted from the documentation and package.
 
 ## Why
@@ -392,13 +414,14 @@ Windows may show a warning because the executable is not code-signed. Verify tha
 ## Features
 
 - Manual `Load / Reload` snapshot collection
+- Top toolbar with `Flight Recorder` and a `Stop` button during recording
 - Optional Auto refresh, default OFF
 - Previous-snapshot comparison with New, Changed, Exited, RAM delta, and VRAM delta states
 - RAM, known VRAM, and visible-row aggregate totals
 - Local TCP listener URL candidates, such as `http://127.0.0.1:7860`
 - Clickable `Local Web` table entries and right-click URL copy
 - Compact / Advanced table view
-- Visible-row-only table rendering for smoother scrolling with 1000+ processes
+- Cached row lists and search results, with rendering limited to rows on screen. Headers stay pinned at the top, scroll horizontally with their columns, and show the active sort direction (`▲` / `▼`).
 - Draggable splitter for resizing the process list and bottom detail panel
 - Parent PID and parent process display
 - Process age, executable path, command line, CWD, and virtual memory details
@@ -412,7 +435,7 @@ Windows may show a warning because the executable is not code-signed. Verify tha
 - Detail actions for opening EXE/CWD locations, navigating to parents and children, and copying summary/JSON data
 - Confirmation dialog with target PIDs, RAM/VRAM totals, and Local Web count before termination
 - Non-removable protection for critical Windows processes plus configurable additional protection
-- Theme-aware selected rows, collector timing diagnostics, and an expanded `--self-check`
+- Theme-aware selected rows and Scope badges, collector timing diagnostics, and an expanded `--self-check`
 - `Settings` editing, reset, open, and reload, with automatic save when closing unsaved changes
 
 ## Build From Source
@@ -472,7 +495,7 @@ To save the normal-renderer output as a BMP (with `--load`, capture occurs after
 3. Sort by RAM, VRAM, growth, name, PID, or process age. Supported column headers are also clickable.
 4. Select one or more quick filters; active filters combine with AND. `All` clears every quick filter.
 5. Use `Compact` for the main cleanup columns, or `Advanced` when you also need Parent/Path/Command Line columns.
-6. Column headers stay visible as you scroll. Selecting a row loads its working directory on demand. Path, Command Line, CWD, and Virtual Memory are shown there in Compact mode.
+6. Headers stay at the top during vertical scrolling and move with the columns during horizontal scrolling. Growth sorts show `Δ RAM MB ▼` or `Δ VRAM MB ▼`. Selecting a row or using `Copy CWD`, `Open CWD`, or `Selected as JSON` retrieves its working directory on demand. In Compact mode the detail panel shows Path, Command Line, CWD, and Virtual Memory.
 7. Drag the splitter between the process list and detail panel to resize both areas.
 8. Check `Local Web` before terminating a process. This can reveal WebUIs or dev servers opened by that PID.
 9. Click a `Local Web` table entry to open its candidate URL. If a process has multiple ports, the table still shows the primary URL and the detail panel lists every URL.
@@ -481,6 +504,7 @@ To save the normal-renderer output as a BMP (with `--load`, capture occurs after
 12. Use `Close`, `Kill`, or `Kill Tree` only after confirming the selected target.
 13. Use the top `Copy` menu to copy visible rows as Excel-friendly TSV.
 14. Use `Settings` for detailed configuration.
+15. For a timeline, open `Flight Recorder` from the toolbar, select a scope, and start recording. Press `Stop` on the same toolbar to finish.
 
 ## Columns
 
@@ -526,15 +550,15 @@ Space-separated terms use AND logic. Prefix a term with `-` to exclude it, and q
 - `Ctrl+C`: copy the selected process summary
 - `Ctrl+Shift+C`: copy visible rows as TSV
 - `Delete`: open Kill confirmation for the selected process. Protected processes are not eligible.
-- `Escape`: clear Search, or clear all quick filters when Search is already empty
+- `Escape`: dismiss a termination confirmation first, then the `Flight Recorder` or `Settings` window, one per keypress. While any is open, table shortcuts are inactive. Otherwise, clear Search, or clear all quick filters if Search is empty.
 
 ## VRAM Collection
 
 RunScope tries multiple non-fatal VRAM sources:
 
-1. Dynamic NVML loading from `nvml.dll`
-2. Windows GPU Process Memory performance counters
-3. Run `nvidia-smi` only when NVML fails and Windows GPU counters provide no data:
+1. RunScope dynamically loads `nvml.dll` and reuses the initialized NVML session. If the DLL is missing, it skips subsequent load attempts.
+2. RunScope reads Windows GPU Process Memory performance counters via native PDH.
+3. RunScope runs `nvidia-smi` only when NVML fails and Windows GPU counters provide no data. If the executable is missing, it skips subsequent attempts.
 
 ```powershell
 nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv,noheader,nounits
@@ -574,6 +598,8 @@ Built-in critical protection includes the following and cannot be disabled throu
 - `fontdrvhost.exe`
 - `Memory Compression`
 - `Secure System`
+
+For a single `Close` or `Kill`, RunScope revalidates only the target PID at confirmation. For `Kill Tree`, it also checks descendants.
 
 `dwm.exe` and `explorer.exe` are also included as configurable additional protected names by default. Protected processes cannot be terminated through RunScope. Kill validation opens a process handle, checks its creation time and executable identity, and terminates that same handle.
 
@@ -649,6 +675,12 @@ Run diagnostics without starting the GUI:
 ```powershell
 .\dist\RunScope.exe --version
 .\dist\RunScope.exe --self-check
+```
+
+Optionally test recording and journal recovery against the release build:
+
+```powershell
+python .\scripts\smoke_recording.py .\dist\RunScope.exe
 ```
 
 ## Limitations
