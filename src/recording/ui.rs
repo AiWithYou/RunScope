@@ -11,6 +11,7 @@ pub struct DiagnosticsApp {
     mode_index: u8,
     output_root: String,
     run: Option<worker::Run>,
+    recorded_scope: String,
     error: Option<String>,
     exit_requested: bool,
 }
@@ -24,6 +25,7 @@ impl DiagnosticsApp {
             mode_index: 0,
             output_root: worker::default_root().to_string_lossy().into_owned(),
             run: None,
+            recorded_scope: String::new(),
             error: None,
             exit_requested: false,
         }
@@ -53,13 +55,27 @@ impl DiagnosticsApp {
             self.error = Some("Choose a recording directory.".into());
             return;
         }
+        let scope = match &config.mode {
+            CaptureMode::AiWorkloads => "AI workloads + children".into(),
+            CaptureMode::All => "All processes".into(),
+            CaptureMode::Tree { root } => format!(
+                "Process tree · PID {} · {}",
+                root.pid,
+                self.inspector
+                    .selected_process()
+                    .map_or("", |p| p.name.as_str())
+            ),
+        };
         match worker::Run::start(
             &PathBuf::from(&self.output_root),
             config,
             self.inspector.settings.clone(),
             Some(ctx.clone()),
         ) {
-            Ok(run) => self.run = Some(run),
+            Ok(run) => {
+                self.recorded_scope = scope;
+                self.run = Some(run);
+            }
             Err(error) => self.error = Some(format!("{error:#}")),
         }
     }
@@ -68,11 +84,13 @@ impl DiagnosticsApp {
         let active = self.active();
         let mut open = self.show_recorder;
         egui::Window::new("Flight recorder · RunScope 2").open(&mut open)
-            .default_size([790.0, 580.0]).resizable(true)
+            .default_size([760.0, 460.0]).resizable(true).collapsible(false)
+            .max_height((ctx.screen_rect().height() - 100.0).max(240.0))
+            .default_pos((ctx.screen_rect().center()-egui::vec2(394.0,255.0)).max(egui::pos2(10.0,10.0)))
             .vscroll(true).show(ctx, |ui| {
-                ui.label("Record an AI workload without changing the process inspector. No automatic termination.");
-                ui.add_enabled_ui(!active, |ui| {
-                    ui.horizontal(|ui| {
+                if !active {
+                    ui.strong("Record processes");
+                    ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut self.mode_index, 0, "AI workloads + children");
                         ui.selectable_value(&mut self.mode_index, 1, "Selected process tree");
                         ui.selectable_value(&mut self.mode_index, 2, "All processes");
@@ -90,13 +108,17 @@ impl DiagnosticsApp {
                             self.config.max_log_bytes = mib * 1048576;
                         }
                     });
-                    ui.horizontal(|ui| { ui.label("Save under"); ui.text_edit_singleline(&mut self.output_root); });
+                    ui.horizontal(|ui| {
+                        ui.label("Save under");
+                        ui.add(egui::TextEdit::singleline(&mut self.output_root).desired_width(f32::INFINITY));
+                    });
                     ui.checkbox(&mut self.config.include_sensitive, "Include executable paths, command lines and working directories (may contain secrets)");
                     ui.small("Default exports still include process names, PIDs, memory values and port numbers. Review before sharing.");
-                });
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(!active, egui::Button::new("Start recording")).clicked() { self.start(ctx); }
-                    if ui.add_enabled(active, egui::Button::new("Stop and write reports")).clicked() {
+                    ui.add_space(5.0);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if !active && ui.add(crate::ui::theme::primary("Start recording")).clicked() { self.start(ctx); }
+                    if active && ui.add(crate::ui::theme::primary("Stop and write reports")).clicked() {
                         if let Some(run) = &mut self.run { run.stop(); }
                     }
                     if let Some(run) = &self.run {
@@ -110,6 +132,8 @@ impl DiagnosticsApp {
                 });
                 if let Some(error) = &self.error { ui.colored_label(ui.visuals().error_fg_color, error); }
                 if let Some(run) = &self.run {
+                    ui.separator();
+                    ui.strong(&self.recorded_scope);
                     if let Some(outcome) = &run.outcome {
                         match outcome {
                             Ok(reason) => { ui.label(format!("Finished: {reason}")); }
@@ -117,7 +141,6 @@ impl DiagnosticsApp {
                         }
                     } else if run.stopping { ui.label("Finishing the current sample and writing reports..."); }
                     let p = &run.progress;
-                    ui.separator();
                     ui.label(format!("{} samples · {:.1}s · {} processes · last collection {}ms · log {:.1} MiB",
                         p.samples, p.elapsed_ms as f64 / 1000.0, p.totals.process_count, p.collection_ms, p.log_bytes as f64 / 1048576.0));
                     let vram = p.totals.vram_bytes_known.map(|v| format!("{:.1} MiB", v as f64 / 1048576.0)).unwrap_or_else(|| "N/A".into());
@@ -128,7 +151,7 @@ impl DiagnosticsApp {
                     ui.small("RAM is a sum of working sets; shared pages can be counted twice. CPU 100% = one logical CPU.");
                     draw_chart(ui, &p.points);
                     ui.small(&p.vram_status);
-                    ui.label("Recent observations (not crash verdicts)");
+                    ui.strong("Recent observations");
                     egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
                         for event in &p.last_events {
                             let process = event.process.as_ref().map(|p| format!("PID {} {}", p.pid, p.name)).unwrap_or_default();
@@ -140,9 +163,9 @@ impl DiagnosticsApp {
                     ui.label(run.directory.to_string_lossy());
                 } else {
                     ui.separator();
-                    ui.label("Start immediately before reproduction; stop after the slowdown or process disappearance.");
-                    ui.label("Outputs: samples.jsonl (all samples), report.json, report.html (bounded summary).");
-                    ui.small("The recorder is independent of inspector filters. Closing this window does not stop recording. Closing RunScope stops and finalizes it. A forced termination can be recovered from complete JSONL records.");
+                    ui.label("Start before reproducing the problem. Stop to write the HTML and JSON reports.");
+                    ui.label("Closing this window keeps recording. Closing RunScope stops and saves it.");
+                    ui.small("All samples stay in samples.jsonl. Inspector filters do not change the recording.");
                 }
             });
         self.show_recorder = open;
@@ -218,7 +241,7 @@ fn draw_chart(ui: &mut egui::Ui, points: &[Point]) {
             )
         })
         .collect();
-    let stroke = egui::Stroke::new(1.5_f32, ui.visuals().selection.bg_fill);
+    let stroke = egui::Stroke::new(1.5_f32, ui.visuals().hyperlink_color);
     for pair in positions.windows(2) {
         painter.line_segment([pair[0], pair[1]], stroke);
     }

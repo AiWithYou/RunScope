@@ -35,18 +35,26 @@ pub fn same_process(left: &ProcessInfo, right: &ProcessInfo) -> bool {
 /// comparison is deliberately separate from [`same_process`], which remains
 /// fail-closed for Close/Kill/Kill Tree validation.
 pub fn same_process_for_snapshot(left: &ProcessInfo, right: &ProcessInfo) -> bool {
-    if left.pid != right.pid || !left.name.eq_ignore_ascii_case(&right.name) {
-        return false;
-    }
+    matches_snapshot(
+        left,
+        right.pid,
+        &right.name,
+        right.start_time,
+        right.exe_path.as_deref(),
+    )
+}
 
-    match (left.start_time, right.start_time) {
-        (Some(left_start), Some(right_start)) => {
-            left_start == right_start
-                && paths_do_not_conflict(left.exe_path.as_deref(), right.exe_path.as_deref())
-        }
-        (None, None) => paths_do_not_conflict(left.exe_path.as_deref(), right.exe_path.as_deref()),
-        _ => false,
-    }
+pub fn matches_snapshot(
+    process: &ProcessInfo,
+    pid: u32,
+    name: &str,
+    start_time: Option<SystemTime>,
+    path: Option<&str>,
+) -> bool {
+    process.pid == pid
+        && process.name.eq_ignore_ascii_case(name)
+        && process.start_time == start_time
+        && paths_do_not_conflict(process.exe_path.as_deref(), path)
 }
 
 pub fn target_list_changed(previous: &[ProcessInfo], current: &[ProcessInfo]) -> bool {

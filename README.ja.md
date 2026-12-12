@@ -6,6 +6,17 @@
 通常起動は従来どおり手動ロードです。v2では「止まった後に何も分からない」を減らすため、
 対象プロセスと子プロセスのRAM・既知VRAM・CPU・I/Oを時系列で記録できます。
 
+## 作業前と比べる（開発版）
+
+1. **Load snapshot**（F5）で作業前の状態を読み込み、**Pin baseline** で固定します。
+2. モデルの読み込みや生成を実行し、F5で更新します。自動更新中も比較先は固定されます。
+3. **VRAM growth** や **RAM growth** で増加量の大きい順に並べます。**New / Changed** で新規・変化のあった行に絞れます。
+4. **new / changed / exited** の件数をクリックすると、基準時点にいて現在は見つからないプロセスの名前、PID、当時のメモリ量を確認できます。件数と終了一覧は全プロセスが対象です。
+
+**Unpin baseline** で、直近2回の読み込み結果の比較に戻ります。基準はアプリを閉じると消えます。検索やフィルターを変えても、記録中の Flight Recorder には影響しません。
+
+![RunScopeで作業前と現在のメモリ使用量を比較する画面（サンプルデータ）](docs/images/runscope-main.png)
+
 ## v2.0.0の追加機能
 
 - **Flight Recorder**：AIワークロード候補、選択プロセスツリー、全プロセスから選択。
@@ -20,7 +31,7 @@
 
 ### まず使う
 
-**Load / Reload → 対象を選択 → Flight Recorder → Selected process tree → Start recording**。
+**Load snapshot → 対象を選択 → Flight Recorder → Selected process tree → Start recording**。
 問題を再現したら上部ツールバーの **Stop** またはレコーダー画面の **Stop and write reports** で停止します。**Open HTML report** で履歴を確認します。
 レコーダー画面を閉じても記録は継続し、アプリを閉じると停止・保存します。
 
@@ -61,7 +72,7 @@ Rust環境がない場合は、GitHub Releasesからzipをダウンロードし�
 1. `RunScope-windows-x64.zip` をダウンロードします。
 2. zipを展開します。
 3. `RunScope.exe` を起動します。
-4. 起動後、`Load / Reload` を押してプロセス一覧を読み込みます。
+4. 起動後、`Load snapshot` を押してプロセス一覧を読み込みます。
 
 `SHA256SUMS.txt` でダウンロードしたexe/zipのSHA256を確認できます。
 
@@ -72,7 +83,7 @@ Windowsの警告が出る場合があります。これは個人ビルドの未�
 - `Load / Reload` による手動スナップショット取得
 - 上部ツールバーの `Flight Recorder` で録画設定を開き、録画中は同じツールバーの `Stop` で停止
 - 任意のAuto refresh、デフォルトOFF
-- 前回スナップショットとの差分（New / Changed / Exited、RAM / VRAM増減）
+- 前回または固定したスナップショットとの差分（New / Changed / Exited、RAM / VRAM増減）
 - RAM表示、既知VRAM表示、表示中プロセスの合計値
 - `http://127.0.0.1:7860` のようなローカルTCP待ち受けURL候補の表示
 - テーブル上の `Local Web` クリックでブラウザ起動、右クリックでURLコピー
@@ -148,17 +159,17 @@ GitHub ActionsでもWindows上で `dist\RunScope.exe`、`dist\RunScope-windows-x
 ## 使い方
 
 1. RunScopeを起動します。
-2. `Load / Reload` を押します。
-3. SortからRAM、VRAM、増加量、名前、PID、年齢で並び替えます。対応する列見出しもクリックできます。
-4. Quick filterを1つ以上選び、AND条件で絞り込みます。`All` は全Quick filterを解除します。
+2. `Load snapshot`（F5）を押します。2回目以降は `Load / Reload` で更新します。
+3. 一覧右上のメニューからRAM、VRAM、増加量、名前、PID、年齢で並び替えます。対応する列見出しもクリックできます。
+4. Quick filterを1つ以上選び、AND条件で絞り込みます。`All` は全Quick filterを解除します。幅が狭いときは `Codex/Claude`、`Heavy RAM`、`Heavy VRAM` を `More` から選べます。
 5. `Compact` では主要列だけ、`Advanced` ではParent/Path/Command Lineも含めて確認できます。
 6. 列見出しは縦スクロール中も上部に残り、横スクロールでは列と一緒に移動します。増加量順では `Δ RAM MB ▼` または `Δ VRAM MB ▼` と表示します。行選択や `Copy CWD` / `Open CWD` / `Selected as JSON` の操作時に、対象の作業フォルダ（CWD）を必要に応じて取得します。Path、Command Line、CWD、Virtual Memoryは詳細パネルに表示されます。
 7. プロセス一覧と詳細パネルの境界をドラッグすると、一覧と詳細の高さを変更できます。
 8. 終了前に `Local Web` を確認します。そのPIDが開いているWebUIや開発サーバー候補を見つけられます。
 9. `Local Web` 列のリンクをクリックして候補URLを開けます。複数ポートがある場合もprimary URLを表示し、詳細パネルに全URLを表示します。
 10. 行を右クリックすると `Open Local Web`、各種コピー、`Close`、`Kill`、`Kill Tree` を使えます。
-11. 下部詳細パネルからEXE/CWDを開く、親・子プロセスへ移動、summary/JSONをコピーできます。
-12. 対象を確認してから `Close`、`Kill`、`Kill Tree` を使います。
+11. 行を選ぶと下部に詳細が開きます。`Open` でEXEや作業フォルダを開き、`Copy` で各項目やJSONをコピーできます。`Deselect` で一覧を広げられます。
+12. 対象を確認してから `End process` メニューの `Close`、`Kill`、`Kill Tree` を使います。
 13. 上部の `Copy` から表示中テーブルをExcel等へ貼れるTSVとしてコピーできます。
 14. 詳細設定は `Settings` から変更できます。
 15. 時系列で調べるときは上部の `Flight Recorder` で対象を選んで録画を開始し、同じツールバーの `Stop` で停止します。
@@ -167,11 +178,11 @@ GitHub ActionsでもWindows上で `dist\RunScope.exe`、`dist\RunScope-windows-x
 
 Compactの列:
 
-- `Scope`
-- `PID`
 - `Process Name`
-- `RAM MB (delta)`
-- `VRAM MB (delta)`
+- `PID`
+- `Scope`
+- `RAM MB`
+- `VRAM MB`
 - `Local Web`
 - `Age`
 
@@ -184,7 +195,9 @@ Advancedでは次の列も追加表示します。
 
 Path、Command Line、CWD、Virtual MemoryはCompactでは下部詳細パネルに表示します。インスペクターのテーブルにはCPU列はありません。
 
-2回目以降のLoadでは、同じプロセスidentity（PID、名前、開始時刻、取得できる場合はPath）だけを比較し、RAM / VRAMの増減を括弧内に表示します。PIDが再利用された場合は別プロセスとして扱います。
+RAM・VRAMの現在値の左に、比較基準からの増減を符号付きで表示します。青と緑のバーは、それぞれ表示中の最大値を基準にした長さです。VRAMの合計は取得できた行の合算で、全行が不明なら `N/A` です。
+
+PID、名前、開始時刻、取得できた場合はパスを照合します。PIDの再利用を検出した場合、以前のプロセスは終了一覧に、新しいプロセスは `New` として一覧に表示します。
 
 ## Search構文
 
@@ -207,7 +220,7 @@ Path、Command Line、CWD、Virtual MemoryはCompactでは下部詳細パネル�
 - `Ctrl+C`: 選択中プロセスのsummaryをコピー
 - `Ctrl+Shift+C`: 表示中テーブルをTSVでコピー
 - `Delete`: 選択中プロセスのKill確認を開く。保護対象プロセスでは無効です。
-- `Escape`: 終了確認、`Flight Recorder`、`Settings` の順に、開いているものを1つ閉じます。これらの表示中は背後のテーブルショートカットを無効にします。通常時はSearchを解除し、Searchが空ならQuick filterを全解除します。
+- `Escape`: 終了確認、`Flight Recorder`、`Settings` の順に、開いているものを1つ閉じます。これらの表示中は背後のテーブルショートカットを無効にします。通常時は検索、Quick filter、行選択の順に解除します。
 
 ## VRAM取得
 

@@ -2,7 +2,7 @@
 
 ## Reproduce a slowdown or disappearance
 
-1. Open RunScope. For a specific process, click **Load / Reload**, then select the row.
+1. Open RunScope. For a specific process, click **Load snapshot** (F5), then select the row.
 2. Open **Flight recorder**, choose **Selected process tree**, and start before reproduction.
    **AI workloads + children** uses name/path/command-line heuristics; **All processes** is broader.
 3. Reproduce the issue. Close the recorder window to keep working; recording continues.

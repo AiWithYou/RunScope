@@ -49,7 +49,7 @@ pub struct WatcherApp {
     pub vram_status: String,
     pub listener_status: String,
     pub timing_status: String,
-    pub snapshot_delta: Option<SnapshotDeltaSummary>,
+    pub comparison: crate::comparison::Comparison,
     pub last_updated: Option<SystemTime>,
     pub loading: bool,
     pub selected_pid: Option<u32>,
@@ -69,18 +69,14 @@ pub struct WatcherApp {
     screenshot_receiver: Option<Receiver<anyhow::Result<PathBuf>>>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SnapshotDeltaSummary {
-    pub started: usize,
-    pub exited: usize,
-    pub changed: usize,
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VisibleProcessStats {
     pub rows: usize,
     pub ram_bytes: u64,
     pub vram_bytes: u64,
+    pub known_vram_rows: usize,
+    pub max_ram: u64,
+    pub max_vram: u64,
     pub gpu_processes: usize,
     pub local_web_processes: usize,
 }
@@ -88,8 +84,11 @@ pub struct VisibleProcessStats {
 impl VisibleProcessStats {
     fn add(&mut self, process: &ProcessInfo) {
         self.rows += 1;
+        self.max_ram = self.max_ram.max(process.ram_bytes);
         self.ram_bytes = self.ram_bytes.saturating_add(process.ram_bytes);
         if let Some(vram) = process.vram_bytes() {
+            self.known_vram_rows += 1;
+            self.max_vram = self.max_vram.max(vram);
             self.vram_bytes = self.vram_bytes.saturating_add(vram);
         }
         self.gpu_processes += usize::from(process.is_gpu_active());
@@ -126,7 +125,7 @@ impl Default for WatcherApp {
     fn default() -> Self {
         let settings_path = Settings::default_path();
         let (settings, status) = match Settings::load_or_default(&settings_path) {
-            Ok(settings) => (settings, "Ready. Click Load.".to_string()),
+            Ok(settings) => (settings, "Ready".to_string()),
             Err(error) => (
                 Settings::default(),
                 format!("Failed to load settings.json; using defaults: {error}"),
@@ -150,13 +149,13 @@ impl Default for WatcherApp {
             vram_status: String::new(),
             listener_status: String::new(),
             timing_status: String::new(),
-            snapshot_delta: None,
+            comparison: Default::default(),
             last_updated: None,
             loading: false,
             selected_pid: None,
             pending_action: None,
             show_settings: false,
-            detail_panel_height: 240.0,
+            detail_panel_height: 0.0,
             protected_process_names_text,
             python_keywords_text,
             codex_root_keywords_text,
@@ -249,6 +248,20 @@ impl WatcherApp {
             Err(mpsc::TrySendError::Disconnected(_)) => {
                 self.status = "Load worker disconnected.".to_string();
             }
+        }
+    }
+
+    pub fn toggle_baseline(&mut self) {
+        if let Some(time) = self.last_updated {
+            self.comparison.toggle_pin(time, &mut self.processes);
+            self.resort();
+            self.scroll_selection_into_view();
+            self.status = if self.comparison.is_pinned() {
+                "Baseline pinned. Reload to compare."
+            } else {
+                "Comparing consecutive snapshots."
+            }
+            .into();
         }
     }
 
@@ -1044,18 +1057,19 @@ impl WatcherApp {
         self.last_auto_refresh = Instant::now();
         match result {
             Ok((snapshot, loaded_settings)) => {
-                let selected_identity = self.selected_pid.and_then(|pid| {
-                    self.processes
-                        .iter()
-                        .find(|process| process.pid == pid)
-                        .cloned()
-                });
                 let mut processes = snapshot.processes;
-                self.snapshot_delta = apply_snapshot_deltas(
-                    &self.processes,
-                    &mut processes,
-                    self.last_updated.is_some(),
-                );
+                if let Some(pid) = self.selected_pid {
+                    let retained = self.index_of(pid).is_some_and(|i| {
+                        processes.iter().any(|p| {
+                            process_identity::same_process_for_snapshot(&self.processes[i], p)
+                        })
+                    });
+                    if !retained {
+                        self.selected_pid = None;
+                    }
+                }
+                self.comparison
+                    .advance(self.last_updated, &self.processes, &mut processes);
                 if !classification_settings_equal(&loaded_settings, &self.settings) {
                     crate::services::scope_detector::assign_scopes(&mut processes, &self.settings);
                 }
@@ -1065,24 +1079,7 @@ impl WatcherApp {
                 self.vram_status = snapshot.vram_status;
                 self.listener_status = snapshot.listener_status;
                 self.timing_status = snapshot.timing_status;
-                self.status = match self.snapshot_delta {
-                    Some(delta) => format!(
-                        "Loaded {} processes. Snapshot: +{} started, -{} exited, {} changed.",
-                        self.processes.len(),
-                        delta.started,
-                        delta.exited,
-                        delta.changed
-                    ),
-                    None => format!("Loaded {} processes.", self.processes.len()),
-                };
-                if let Some(expected) = selected_identity {
-                    if !self.processes.iter().any(|process| {
-                        process.pid == expected.pid
-                            && process_identity::same_process_for_snapshot(&expected, process)
-                    }) {
-                        self.selected_pid = None;
-                    }
-                }
+                self.status = format!("Loaded {} processes", self.processes.len());
                 if self.selected_pid.is_none() && self.screenshot_path.is_some() {
                     self.selected_pid = self
                         .visible_process_indices()
@@ -1280,7 +1277,9 @@ impl WatcherApp {
                 self.status = "Search cleared.".to_string();
             } else if self.has_active_quick_filters() {
                 self.apply_quick_filter(QuickFilter::All);
-                self.status = "Quick filter cleared.".to_string();
+                self.status = "Quick filters cleared.".to_string();
+            } else {
+                self.selected_pid = None;
             }
         }
 
@@ -1580,54 +1579,6 @@ fn toggle_quick_filter(settings: &mut Settings, filter: QuickFilter) {
     }
 }
 
-fn apply_snapshot_deltas(
-    previous: &[ProcessInfo],
-    current: &mut [ProcessInfo],
-    has_baseline: bool,
-) -> Option<SnapshotDeltaSummary> {
-    if !has_baseline {
-        return None;
-    }
-
-    let previous_by_pid = previous
-        .iter()
-        .map(|process| (process.pid, process))
-        .collect::<HashMap<_, _>>();
-    let mut matched_previous = HashSet::new();
-    let mut summary = SnapshotDeltaSummary::default();
-    for process in current {
-        let Some(previous) = previous_by_pid
-            .get(&process.pid)
-            .copied()
-            .filter(|previous| process_identity::same_process_for_snapshot(previous, process))
-        else {
-            process.snapshot_state = SnapshotState::New;
-            summary.started += 1;
-            continue;
-        };
-
-        matched_previous.insert(previous.pid);
-        process.ram_delta_bytes = Some(signed_byte_delta(process.ram_bytes, previous.ram_bytes));
-        process.vram_delta_bytes = match (process.vram_bytes(), previous.vram_bytes()) {
-            (Some(current), Some(previous)) => Some(signed_byte_delta(current, previous)),
-            _ => None,
-        };
-        let changed = process.ram_delta_bytes != Some(0)
-            || process.vram_delta_bytes.is_some_and(|delta| delta != 0);
-        process.snapshot_state = if changed {
-            summary.changed += 1;
-            SnapshotState::Changed
-        } else {
-            SnapshotState::Unchanged
-        };
-    }
-    summary.exited = previous
-        .iter()
-        .filter(|process| !matched_previous.contains(&process.pid))
-        .count();
-    Some(summary)
-}
-
 fn enrich_action_processes(current: &mut [ProcessInfo], loaded: &[ProcessInfo]) {
     let loaded_by_pid = loaded
         .iter()
@@ -1681,14 +1632,6 @@ fn listener_keys(process: &ProcessInfo) -> Vec<(&str, u16, &str)> {
     keys.sort_unstable();
     keys.dedup();
     keys
-}
-
-fn signed_byte_delta(current: u64, previous: u64) -> i64 {
-    if current >= previous {
-        current.saturating_sub(previous).min(i64::MAX as u64) as i64
-    } else {
-        -(previous.saturating_sub(current).min(i64::MAX as u64) as i64)
-    }
 }
 
 fn explorer_select(path: &str) -> Command {
@@ -2168,6 +2111,194 @@ mod tests {
         assert!(!settings.memory_changed_only);
     }
 
+    fn load_rows(app: &mut WatcherApp, processes: Vec<ProcessInfo>) {
+        let (send, recv) = mpsc::channel();
+        send.send(Ok((
+            ProcessSnapshot {
+                processes,
+                ..Default::default()
+            },
+            app.settings.clone(),
+        )))
+        .unwrap();
+        app.load_receiver = Some(recv);
+        app.poll_load();
+    }
+
+    #[test]
+    fn pin_and_unpin_recompute_growth_order_and_filters_immediately() {
+        let mut app = WatcherApp {
+            settings: Settings::default(),
+            sort: SortPreset::RamGrowth,
+            ..Default::default()
+        };
+        let rows = |a, b| vec![process(1, "one", 10, a), process(2, "two", 20, b)];
+        load_rows(&mut app, rows(100, 100));
+        app.toggle_baseline();
+        let baseline = app.last_updated.unwrap();
+        load_rows(&mut app, rows(300, 100));
+        load_rows(&mut app, rows(300, 150));
+        assert_eq!(app.comparison.summary.as_ref().unwrap().time, baseline);
+        app.search = "state:changed".into();
+        assert_eq!(app.visible_process_indices(), [0, 1]);
+        assert_eq!(app.processes[0].pid, 1);
+        assert_eq!(
+            app.processes[0].ram_delta_bytes,
+            Some(mb_to_bytes(200) as i64)
+        );
+        app.select_pid(1);
+        app.toggle_baseline();
+        assert!(!app.comparison.is_pinned());
+        assert_eq!(app.processes[0].pid, 2);
+        assert_eq!(app.visible_process_indices(), [0]);
+        assert!(app.selected_process().is_none());
+        app.toggle_baseline();
+        assert!(app.visible_process_indices().is_empty());
+    }
+
+    #[test]
+    fn pin_preserves_exit_data_across_pid_reuse_and_failed_loads() {
+        let mut app = WatcherApp {
+            settings: Settings::default(),
+            ..Default::default()
+        };
+        load_rows(
+            &mut app,
+            vec![process(10, "old", 100, 5), process(20, "gone", 100, 50)],
+        );
+        app.select_pid(10);
+        app.toggle_baseline();
+        load_rows(&mut app, vec![process(10, "new", 200, 25)]);
+        assert_eq!(app.selected_pid, None);
+        let (send, recv) = mpsc::channel();
+        send.send(Err(anyhow!("fixture"))).unwrap();
+        app.load_receiver = Some(recv);
+        app.poll_load();
+        assert!(app.comparison.is_pinned());
+        assert_eq!(app.comparison.summary.as_ref().unwrap().exited, [20, 10]);
+        assert_eq!(app.comparison.exited(10).unwrap().name, "old");
+        assert_eq!(app.processes[0].snapshot_state, SnapshotState::New);
+        assert!(app.index_of(20).is_none());
+        load_rows(&mut app, vec![process(10, "new", 200, 30)]);
+        assert_eq!(app.processes[0].ram_delta_bytes, None);
+        app.toggle_baseline();
+        assert_eq!(
+            app.processes[0].ram_delta_bytes,
+            Some(mb_to_bytes(5) as i64)
+        );
+        assert!(app.comparison.summary.as_ref().unwrap().exited.is_empty());
+    }
+
+    #[test]
+    fn first_pin_is_reversible_and_unknown_vram_never_becomes_a_zero_delta() {
+        let mut app = WatcherApp {
+            settings: Settings::default(),
+            ..Default::default()
+        };
+        let p = process(10, "test", 100, 5);
+        load_rows(&mut app, vec![p.clone()]);
+        app.toggle_baseline();
+        assert_eq!(app.processes[0].snapshot_state, SnapshotState::Unchanged);
+        app.toggle_baseline();
+        assert!(app.comparison.summary.is_none());
+        assert_eq!(app.processes[0].snapshot_state, SnapshotState::Unavailable);
+        assert_eq!(app.processes[0].ram_delta_bytes, None);
+        assert_eq!(app.visible_process_stats().known_vram_rows, 0);
+        let mut known = p.clone();
+        known.gpu = Some(crate::model::GpuProcessInfo {
+            vram_bytes: Some(0),
+            ..Default::default()
+        });
+        load_rows(&mut app, vec![known]);
+        assert_eq!(app.visible_process_stats().known_vram_rows, 1);
+        assert_eq!(app.processes[0].vram_delta_bytes, None);
+        load_rows(&mut app, vec![p]);
+        assert_eq!(app.processes[0].vram_delta_bytes, None);
+    }
+
+    #[test]
+    fn inspector_clicks_open_details_toggle_baseline_and_inspect_exit_without_selecting_it() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        crate::ui::theme::install(&ctx);
+        let mut app = WatcherApp {
+            settings: Settings::default(),
+            ..Default::default()
+        };
+        let mut row = process(10, "live.exe", 100, 10);
+        row.cwd_queried = true;
+        load_rows(
+            &mut app,
+            vec![row.clone(), process(20, "gone.exe", 100, 50)],
+        );
+        let frame = |app: &mut WatcherApp, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 520.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                crate::ui::draw(ctx, app, &mut false, false, &mut false)
+            })
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                Shape::Text(t) => Some((
+                    t.galley.text().to_string(),
+                    t.visual_bounding_rect().center(),
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        let click = |app: &mut WatcherApp, label: &str| {
+            let shapes = frame(app, vec![]);
+            let &(_, pos) = shapes
+                .iter()
+                .find(|(text, _)| text.contains(label))
+                .unwrap_or_else(|| panic!("Missing {label}: {shapes:?}"));
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        frame(&mut app, vec![]);
+        click(&mut app, "live.exe");
+        assert_eq!(app.selected_pid, Some(10));
+        click(&mut app, "Pin baseline");
+        assert!(app.comparison.is_pinned());
+        load_rows(&mut app, vec![row]);
+        click(&mut app, "1 exited");
+        frame(&mut app, vec![]);
+        let shapes = frame(&mut app, vec![]);
+        assert!(
+            shapes.iter().any(|(text, _)| text == "gone.exe"),
+            "{shapes:?}"
+        );
+        assert_eq!(app.selected_pid, Some(10));
+        assert_eq!(app.visible_process_stats().rows, 1);
+    }
+
+    fn compare(
+        previous: &[ProcessInfo],
+        current: &mut [ProcessInfo],
+    ) -> crate::comparison::Summary {
+        let mut comparison = crate::comparison::Comparison::default();
+        comparison.advance(Some(UNIX_EPOCH), previous, current);
+        comparison.summary.unwrap()
+    }
+
     #[test]
     fn snapshot_delta_tracks_started_exited_and_changed_by_identity() {
         let previous = vec![
@@ -2179,10 +2310,10 @@ mod tests {
             process(30, "cargo.exe", 100, 25),
         ];
 
-        let summary = apply_snapshot_deltas(&previous, &mut current, true).unwrap();
+        let summary = compare(&previous, &mut current);
 
         assert_eq!(summary.started, 1);
-        assert_eq!(summary.exited, 1);
+        assert_eq!(summary.exited.len(), 1);
         assert_eq!(summary.changed, 1);
         assert_eq!(current[0].ram_delta_bytes, Some(mb_to_bytes(40) as i64));
         assert_eq!(current[0].snapshot_state, SnapshotState::Changed);
@@ -2194,10 +2325,10 @@ mod tests {
         let previous = vec![process(10, "python.exe", 100, 100)];
         let mut current = vec![process(10, "python.exe", 101, 100)];
 
-        let summary = apply_snapshot_deltas(&previous, &mut current, true).unwrap();
+        let summary = compare(&previous, &mut current);
 
         assert_eq!(summary.started, 1);
-        assert_eq!(summary.exited, 1);
+        assert_eq!(summary.exited.len(), 1);
         assert_eq!(summary.changed, 0);
         assert_eq!(current[0].ram_delta_bytes, None);
         assert_eq!(current[0].snapshot_state, SnapshotState::New);
@@ -2213,10 +2344,10 @@ mod tests {
             ..previous.clone()
         }];
 
-        let summary = apply_snapshot_deltas(&[previous], &mut current, true).unwrap();
+        let summary = compare(&[previous], &mut current);
 
         assert_eq!(summary.started, 0);
-        assert_eq!(summary.exited, 0);
+        assert_eq!(summary.exited.len(), 0);
         assert_eq!(summary.changed, 1);
         assert_eq!(current[0].ram_delta_bytes, Some(mb_to_bytes(40) as i64));
         assert_eq!(current[0].snapshot_state, SnapshotState::Changed);
@@ -2294,13 +2425,13 @@ mod regression_state_settings {
             vram_status: String::new(),
             listener_status: String::new(),
             timing_status: String::new(),
-            snapshot_delta: None,
+            comparison: Default::default(),
             last_updated: None,
             loading: false,
             selected_pid: None,
             pending_action: None,
             show_settings: false,
-            detail_panel_height: 240.0,
+            detail_panel_height: 0.0,
             protected_process_names_text: String::new(),
             python_keywords_text: String::new(),
             codex_root_keywords_text: String::new(),

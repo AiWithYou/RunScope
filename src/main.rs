@@ -1,5 +1,6 @@
 mod app;
 mod collectors;
+mod comparison;
 mod fonts;
 mod model;
 mod recording;
@@ -93,7 +94,8 @@ fn main() -> eframe::Result<()> {
         "RunScope",
         options,
         Box::new(move |cc| {
-            fonts::install_japanese_fonts(&cc.egui_ctx);
+            fonts::install(&cc.egui_ctx);
+            ui::theme::install(&cc.egui_ctx);
             let mut app = app::WatcherApp::default();
             if let Some(path) = screenshot_path {
                 app.set_screenshot_path(path);

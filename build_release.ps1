@@ -37,6 +37,8 @@ Copy-Item -LiteralPath "README.ja.md" -Destination (Join-Path $packageDir "READM
 Copy-Item -LiteralPath "LICENSE" -Destination (Join-Path $packageDir "LICENSE") -Force
 Copy-Item -LiteralPath "settings.example.json" -Destination (Join-Path $packageDir "settings.example.json") -Force
 New-Item -ItemType Directory -Force -Path (Join-Path $packageDir "docs") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $packageDir "docs\images") | Out-Null
+Copy-Item -LiteralPath "docs\images\runscope-main.png" -Destination (Join-Path $packageDir "docs\images\runscope-main.png") -Force
 Copy-Item -LiteralPath "docs\RECORDING.md" -Destination (Join-Path $packageDir "docs\RECORDING.md") -Force
 Copy-Item -LiteralPath "CHANGELOG.md" -Destination (Join-Path $packageDir "CHANGELOG.md") -Force
 

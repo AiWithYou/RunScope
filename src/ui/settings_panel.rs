@@ -11,45 +11,63 @@ pub fn draw(ctx: &egui::Context, app: &mut WatcherApp) {
     egui::Window::new("Settings")
         .open(&mut open)
         .resizable(true)
-        .default_width(680.0)
-        .default_height(640.0)
+        .collapsible(false)
+        .default_width(720.0)
+        .min_width(560.0)
+        .default_height(460.0)
+        .max_height((ctx.screen_rect().height() - 100.0).max(240.0))
+        .default_pos(
+            (ctx.screen_rect().center() - egui::vec2(374.0, 255.0)).max(egui::pos2(10.0, 10.0)),
+        )
         .show(ctx, |ui| {
             egui::ScrollArea::vertical()
+                .max_height((ui.available_height() - 78.0).max(120.0))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let changed = draw_general(ui, app)
-                        | draw_filters(ui, app)
-                        | draw_protection(ui, app)
-                        | draw_keywords(ui, app);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.spacing_mut().interact_size.y = 23.0;
+                    let mut changed = false;
+                    if ui.available_width() >= 650.0 {
+                        ui.columns(2, |columns| {
+                            changed |= draw_general(&mut columns[0], app);
+                            changed |= draw_filters(&mut columns[1], app);
+                        });
+                    } else {
+                        changed |= draw_general(ui, app);
+                        changed |= draw_filters(ui, app);
+                    }
+                    ui.separator();
+                    changed |= draw_protection(ui, app);
+                    changed |= draw_keywords(ui, app);
                     if changed {
                         app.mark_settings_dirty();
                     }
                     draw_about(ui);
-
-                    ui.separator();
-                    if app.settings_dirty {
-                        ui.colored_label(
-                            ui.visuals().warn_fg_color,
-                            "Unsaved changes. Closing this window saves them automatically.",
-                        );
-                    } else {
-                        ui.label("Settings are saved.");
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Save").clicked() {
-                            app.save_settings_from_editor();
-                        }
-                        if ui.button("Reload settings.json").clicked() {
-                            app.reload_settings_from_disk();
-                        }
-                        if ui.button("Open settings.json").clicked() {
-                            app.open_settings_json();
-                        }
-                        if ui.button("Reset to default").clicked() {
-                            app.reset_settings_to_default();
-                        }
-                    });
                 });
+
+            ui.separator();
+            if app.settings_dirty {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "Unsaved changes. Closing this window saves them automatically.",
+                );
+            } else {
+                ui.label("Settings are saved.");
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(super::theme::primary("Save")).clicked() {
+                    app.save_settings_from_editor();
+                }
+                if ui.button("Reload settings.json").clicked() {
+                    app.reload_settings_from_disk();
+                }
+                if ui.button("Open settings.json").clicked() {
+                    app.open_settings_json();
+                }
+                if ui.button("Reset to default").clicked() {
+                    app.reset_settings_to_default();
+                }
+            });
         });
     if !open {
         app.close_settings_window();
@@ -160,18 +178,18 @@ fn draw_filters(ui: &mut egui::Ui, app: &mut WatcherApp) -> bool {
                 &mut app.settings.codex_related_only,
                 "Codex/Terminal related only",
             );
-            ui.checkbox(&mut app.settings.heavy_ram_only, "Heavy RAM");
             ui.horizontal_wrapped(|ui| {
-                ui.label("Heavy RAM threshold MB");
+                ui.checkbox(&mut app.settings.heavy_ram_only, "Heavy RAM");
+                ui.label("MB ≥");
                 ui.add(
                     egui::DragValue::new(&mut app.settings.heavy_ram_threshold_mb)
                         .speed(128.0)
                         .range(0..=1_048_576),
                 );
             });
-            ui.checkbox(&mut app.settings.heavy_vram_only, "Heavy VRAM");
             ui.horizontal_wrapped(|ui| {
-                ui.label("Heavy VRAM threshold MB");
+                ui.checkbox(&mut app.settings.heavy_vram_only, "Heavy VRAM");
+                ui.label("MB ≥");
                 ui.add(
                     egui::DragValue::new(&mut app.settings.heavy_vram_threshold_mb)
                         .speed(128.0)
@@ -180,7 +198,7 @@ fn draw_filters(ui: &mut egui::Ui, app: &mut WatcherApp) -> bool {
             });
             ui.checkbox(
                 &mut app.settings.memory_changed_only,
-                "New / changed since previous snapshot",
+                "New / changed since comparison baseline",
             );
 
             let mut hide_system = !app.settings.show_system_processes;

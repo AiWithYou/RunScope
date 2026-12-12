@@ -1,12 +1,15 @@
+use super::theme;
 use crate::app::WatcherApp;
 use crate::model::ProcessInfo;
 use crate::services::formatter;
+use egui::{Button, RichText, Ui};
 use std::collections::HashSet;
 
 #[derive(Default)]
 enum DetailAction {
     #[default]
     None,
+    Deselect,
     Status(&'static str),
     Select(u32),
     OpenWeb,
@@ -35,30 +38,28 @@ pub fn draw(
     };
 
     let mut action = DetailAction::None;
-    egui::ScrollArea::vertical()
-        .id_source((
-            "detail_panel_scroll",
-            process.pid,
-            process.start_time.and_then(|time| {
-                time.duration_since(std::time::UNIX_EPOCH)
-                    .ok()
-                    .map(|duration| duration.as_secs())
-            }),
-        ))
-        .auto_shrink([false, false])
+    egui::Frame::none()
+        .inner_margin(egui::Margin::symmetric(14.0, 5.0))
         .show(ui, |ui| {
-            draw_action_card(ui, ctx, app, process, &mut action);
-            ui.add_space(6.0);
-            draw_summary_card(ui, process, now);
-            ui.add_space(6.0);
-            draw_local_web_card(ui, ctx, process, &mut action);
-            ui.add_space(6.0);
-            draw_details_card(ui, process);
-            ui.add_space(6.0);
-            draw_children_card(ui, app, process, &mut action);
+            draw_header(ui, process, &mut action);
+            egui::ScrollArea::vertical()
+                .id_source(("process_details", process.pid, process.start_time))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().interact_size.y = 19.0;
+                    draw_summary(ui, app, process, now, &mut action);
+                    draw_fields(ui, process);
+                    if !process.local_endpoints.is_empty() {
+                        draw_local_web(ui, ctx, process, &mut action);
+                    }
+                    if !process.children.is_empty() {
+                        draw_children(ui, app, process, &mut action);
+                    }
+                });
         });
     match action {
         DetailAction::None => {}
+        DetailAction::Deselect => app.selected_pid = None,
         DetailAction::Status(status) => app.status = status.into(),
         DetailAction::Select(pid) => app.select_pid(pid),
         DetailAction::OpenWeb => app.open_selected_local_web(ctx),
@@ -73,206 +74,222 @@ pub fn draw(
     }
 }
 
-fn draw_summary_card(ui: &mut egui::Ui, process: &ProcessInfo, now: std::time::SystemTime) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(&process.name);
-            metric(ui, "PID", process.pid.to_string());
-            metric(
-                ui,
-                "RAM",
-                format!("{} MB", formatter::bytes_to_mb_text(process.ram_bytes)),
-            );
-            metric(
-                ui,
-                "VRAM",
-                format!(
-                    "{} MB",
-                    formatter::optional_bytes_to_mb_text(process.vram_bytes())
-                ),
-            );
-            metric(ui, "Age", formatter::age_text_at(process.start_time, now));
-            metric(ui, "State", process.snapshot_state.to_string());
-            if process.ram_delta_bytes.is_some() {
-                metric(
-                    ui,
-                    "RAM delta",
-                    format!(
-                        "{} MB",
-                        formatter::optional_delta_mb_text(process.ram_delta_bytes)
-                    ),
-                );
-            }
-            if process.vram_delta_bytes.is_some() {
-                metric(
-                    ui,
-                    "VRAM delta",
-                    format!(
-                        "{} MB",
-                        formatter::optional_delta_mb_text(process.vram_delta_bytes)
-                    ),
-                );
-            }
-            metric(
-                ui,
-                "Parent",
-                format!(
-                    "{} ({})",
-                    process.parent_name.as_deref().unwrap_or_default(),
-                    process
-                        .parent_pid
-                        .map(|pid| pid.to_string())
-                        .unwrap_or_default()
-                ),
-            );
-            metric(ui, "Scope", process.scope.to_string());
-            if process.protected {
-                metric(
-                    ui,
-                    "Protected",
-                    process
-                        .protection_reason
-                        .clone()
-                        .unwrap_or_else(|| "true".to_string()),
-                );
-            }
+fn draw_header(ui: &mut Ui, process: &ProcessInfo, action: &mut DetailAction) {
+    ui.horizontal(|ui| {
+        let title = RichText::new(&process.name).heading().size(17.0);
+        let max_width = (ui.available_width() - 510.0).max(200.0);
+        ui.allocate_ui(egui::vec2((max_width - 100.0).min(340.0), 26.0), |ui| {
+            ui.add(egui::Label::new(title).truncate())
+                .on_hover_text(&process.name);
         });
-    });
-}
-
-fn draw_action_card(
-    ui: &mut egui::Ui,
-    ctx: &egui::Context,
-    app: &WatcherApp,
-    process: &ProcessInfo,
-    action: &mut DetailAction,
-) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Open");
+        ui.colored_label(theme::muted(ui), format!("PID {}", process.pid));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add_enabled(
-                    process.primary_local_web_url().is_some(),
-                    egui::Button::new("Open Local Web"),
-                )
+                .button("Deselect")
+                .on_hover_text("Hide process details (Esc)")
                 .clicked()
             {
-                *action = DetailAction::OpenWeb;
-            }
-            if ui
-                .add_enabled(
-                    process.exe_path.is_some(),
-                    egui::Button::new("Show EXE in Explorer"),
-                )
-                .on_hover_text("Select the executable in Windows Explorer.")
-                .clicked()
-            {
-                *action = DetailAction::Reveal;
-            }
-            if ui
-                .add_enabled(
-                    process.exe_path.is_some(),
-                    egui::Button::new("Open EXE Folder"),
-                )
-                .on_hover_text("Open the executable folder in Windows Explorer.")
-                .clicked()
-            {
-                *action = DetailAction::OpenFolder;
-            }
-            if ui
-                .add_enabled(process.cwd.is_some(), egui::Button::new("Open CWD"))
-                .on_hover_text("Open the process working directory in Windows Explorer.")
-                .clicked()
-            {
-                *action = DetailAction::OpenCwd;
-            }
-            if let Some(parent_pid) = process.parent_pid {
-                let parent_available = app.index_of(parent_pid).is_some();
-                if ui
-                    .add_enabled(parent_available, egui::Button::new("Select Parent"))
-                    .clicked()
-                {
-                    *action = DetailAction::Select(parent_pid);
-                }
+                *action = DetailAction::Deselect;
             }
             ui.separator();
-            ui.strong("Terminate");
-            if ui
-                .add_enabled(!process.protected, egui::Button::new("Close"))
-                .clicked()
-            {
-                *action = DetailAction::Close;
-            }
-            if ui
-                .add_enabled(!process.protected, egui::Button::new("Kill"))
-                .clicked()
-            {
-                *action = DetailAction::Kill;
-            }
-            if ui
-                .add_enabled(!process.protected, egui::Button::new("Kill Tree"))
-                .clicked()
-            {
-                *action = DetailAction::KillTree;
-            }
-        });
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Copy");
-            if ui.button("Copy PID").clicked() {
-                ctx.copy_text(process.pid.to_string());
-                *action = DetailAction::Status("Copied PID.");
-            }
-            if ui.button("Copy Name").clicked() {
-                ctx.copy_text(process.name.clone());
-                *action = DetailAction::Status("Copied process name.");
-            }
-            if ui
-                .add_enabled(process.exe_path.is_some(), egui::Button::new("Copy Path"))
-                .clicked()
-            {
-                ctx.copy_text(process.exe_path.clone().unwrap_or_default());
-                *action = DetailAction::Status("Copied executable path.");
-            }
-            if ui
-                .add_enabled(
-                    process.command_line.is_some(),
-                    egui::Button::new("Copy Command"),
-                )
-                .clicked()
-            {
-                ctx.copy_text(process.command_line.clone().unwrap_or_default());
-                *action = DetailAction::Status("Copied command line.");
-            }
-            if ui
-                .add_enabled(process.cwd.is_some(), egui::Button::new("Copy CWD"))
-                .clicked()
-            {
-                ctx.copy_text(process.cwd.clone().unwrap_or_default());
-                *action = DetailAction::Status("Copied working directory.");
-            }
-            if ui.button("Copy Summary").clicked() {
-                *action = DetailAction::CopySummary;
-            }
-            if ui.button("Copy JSON").clicked() {
-                *action = DetailAction::CopyJson;
+            ui.add_enabled_ui(!process.protected, |ui| {
+                ui.menu_button(
+                    RichText::new("End process").color(ui.visuals().error_fg_color),
+                    |ui| {
+                        for (label, next) in [
+                            ("Close...", DetailAction::Close),
+                            ("Kill...", DetailAction::Kill),
+                            ("Kill Tree...", DetailAction::KillTree),
+                        ] {
+                            if ui.button(label).clicked() {
+                                *action = next;
+                                ui.close_menu();
+                            }
+                        }
+                    },
+                );
+            });
+            ui.menu_button("Copy", |ui| {
+                let pid = process.pid.to_string();
+                for (label, text) in [
+                    ("PID", Some(pid.as_str())),
+                    ("Name", Some(process.name.as_str())),
+                    ("Path", process.exe_path.as_deref()),
+                    ("Command line", process.command_line.as_deref()),
+                    ("CWD", process.cwd.as_deref()),
+                ] {
+                    if ui.add_enabled(text.is_some(), Button::new(label)).clicked() {
+                        ui.ctx().copy_text(text.unwrap_or_default().to_owned());
+                        *action = DetailAction::Status("Copied to clipboard.");
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                if ui.button("Summary").clicked() {
+                    *action = DetailAction::CopySummary;
+                    ui.close_menu();
+                }
+                if ui.button("JSON").clicked() {
+                    *action = DetailAction::CopyJson;
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button("Open", |ui| {
+                for (label, enabled, next) in [
+                    (
+                        "Show EXE in Explorer",
+                        process.exe_path.is_some(),
+                        DetailAction::Reveal,
+                    ),
+                    (
+                        "Open EXE Folder",
+                        process.exe_path.is_some(),
+                        DetailAction::OpenFolder,
+                    ),
+                    ("Open CWD", process.cwd.is_some(), DetailAction::OpenCwd),
+                ] {
+                    if ui.add_enabled(enabled, Button::new(label)).clicked() {
+                        *action = next;
+                        ui.close_menu();
+                    }
+                }
+            });
+            if let Some(url) = process.primary_local_web_url() {
+                if ui.button("Open Local Web").on_hover_text(url).clicked() {
+                    *action = DetailAction::OpenWeb;
+                }
             }
         });
     });
 }
 
-fn draw_local_web_card(
+fn draw_summary(
+    ui: &mut Ui,
+    app: &WatcherApp,
+    p: &ProcessInfo,
+    now: std::time::SystemTime,
+    action: &mut DetailAction,
+) {
+    ui.horizontal_wrapped(|ui| {
+        let muted = theme::muted(ui);
+        ui.colored_label(muted, "RAM");
+        ui.monospace(format!(
+            "{} MB",
+            formatter::bytes_with_delta_mb_text(p.ram_bytes, p.ram_delta_bytes)
+        ));
+        ui.separator();
+        ui.colored_label(muted, "VRAM");
+        ui.monospace(
+            p.vram_bytes()
+                .map(|v| {
+                    format!(
+                        "{} MB",
+                        formatter::bytes_with_delta_mb_text(v, p.vram_delta_bytes)
+                    )
+                })
+                .unwrap_or_else(|| "N/A".into()),
+        );
+        ui.separator();
+        ui.label(format!(
+            "{}  ·  {}  ·  {}",
+            p.scope,
+            p.snapshot_state,
+            formatter::age_text_at(p.start_time, now)
+        ));
+        if let Some(pid) = p.parent_pid {
+            ui.separator();
+            ui.colored_label(muted, "Parent");
+            let label = format!("{} ({pid})", p.parent_name.as_deref().unwrap_or("PID"));
+            if process_link(ui, app, pid, label) {
+                *action = DetailAction::Select(pid);
+            }
+        }
+        if p.protected {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                p.protection_reason.as_deref().unwrap_or("Protected"),
+            );
+        }
+    });
+}
+
+fn process_link(ui: &mut Ui, app: &WatcherApp, pid: u32, label: String) -> bool {
+    let visible = app
+        .index_of(pid)
+        .is_some_and(|i| app.visible_process_view().indices.binary_search(&i).is_ok());
+    ui.add_enabled(visible, egui::Link::new(label))
+        .on_disabled_hover_text("Outside the current results. Check the filters and snapshot.")
+        .clicked()
+}
+
+fn draw_fields(ui: &mut Ui, p: &ProcessInfo) {
+    egui::Grid::new("process_metadata")
+        .spacing([16.0, 3.0])
+        .max_col_width((ui.available_width() - 135.0).max(180.0))
+        .show(ui, |ui| {
+            for (label, text) in [
+                ("Path", p.exe_path.as_deref()),
+                ("CWD", p.cwd.as_deref()),
+                ("Command", p.command_line.as_deref()),
+            ] {
+                ui.colored_label(theme::muted(ui), label);
+                ui.add(
+                    egui::Label::new(RichText::new(text.unwrap_or("N/A")).monospace())
+                        .wrap()
+                        .selectable(true),
+                );
+                ui.end_row();
+            }
+            ui.colored_label(theme::muted(ui), "Virtual memory");
+            ui.horizontal_wrapped(|ui| {
+                ui.monospace(format!(
+                    "{} MB",
+                    formatter::bytes_to_mb_text(p.virtual_memory_bytes)
+                ));
+                ui.separator();
+                ui.colored_label(theme::muted(ui), "Detection");
+                ui.label(format!(
+                    "Python: {}    Codex/Claude: {}",
+                    p.python_related, p.codex_related
+                ));
+            });
+            ui.end_row();
+            if let Some(gpu) = p.gpu.as_ref().filter(|g| {
+                !g.device_indices.is_empty()
+                    || !g.device_names.is_empty()
+                    || g.process_type != crate::model::GpuProcessType::Unknown
+            }) {
+                let indices = gpu
+                    .device_indices
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ui.colored_label(theme::muted(ui), "GPU");
+                ui.label(format!(
+                    "Devices [{}] {} {:?}",
+                    if indices.is_empty() {
+                        "unknown"
+                    } else {
+                        &indices
+                    },
+                    gpu.device_names.join(", "),
+                    gpu.process_type
+                ));
+                ui.end_row();
+            }
+        });
+}
+
+fn draw_local_web(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
     process: &ProcessInfo,
     action: &mut DetailAction,
 ) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
+    ui.separator();
+    ui.vertical(|ui| {
         ui.strong("Local Web");
-        if process.local_endpoints.is_empty() {
-            ui.label("No local listening ports found for this PID.");
-            return;
-        }
         if ui.button("Copy all URLs").clicked() {
             ctx.copy_text(process.local_web_summary());
             *action = DetailAction::Status("Copied Local Web URLs.");
@@ -286,75 +303,30 @@ fn draw_local_web_card(
     });
 }
 
-fn draw_details_card(ui: &mut egui::Ui, process: &ProcessInfo) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.strong("Details");
-        ui.monospace(format!(
-            "Path        : {}",
-            process.exe_path.as_deref().unwrap_or_default()
-        ));
-        ui.monospace(format!(
-            "CommandLine : {}",
-            process.command_line.as_deref().unwrap_or_default()
-        ));
-        ui.monospace(format!(
-            "CWD         : {}",
-            process.cwd.as_deref().unwrap_or_default()
-        ));
-        ui.monospace(format!(
-            "Virtual Mem : {} MB",
-            formatter::bytes_to_mb_text(process.virtual_memory_bytes)
-        ));
-        ui.monospace(format!("Python      : {}", process.python_related));
-        ui.monospace(format!("Codex/Claude: {}", process.codex_related));
-        if let Some(gpu) = &process.gpu {
-            ui.monospace(format!(
-                "GPU         : devices [{}] {} {:?}",
-                if gpu.device_indices.is_empty() {
-                    "unknown".to_string()
-                } else {
-                    gpu.device_indices
-                        .iter()
-                        .map(u32::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                },
-                gpu.device_names.join(", "),
-                gpu.process_type
-            ));
-        }
-    });
-}
-
-fn draw_children_card(
+fn draw_children(
     ui: &mut egui::Ui,
     app: &WatcherApp,
     process: &ProcessInfo,
     action: &mut DetailAction,
 ) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
+    ui.separator();
+    ui.vertical(|ui| {
         ui.strong("Child processes");
-        if process.children.is_empty() {
-            ui.label("No child processes in the loaded snapshot.");
-            return;
-        }
-
         let mut rows = Vec::new();
         let mut visited = HashSet::new();
         collect_child_rows(app, process.pid, 0, &mut visited, &mut rows);
         for row in rows.iter().take(60) {
             ui.horizontal(|ui| {
                 ui.add_space(row.depth as f32 * 16.0);
-                if ui
-                    .selectable_label(
-                        false,
-                        format!(
-                            "PID {:>6}  {:<28} RAM {:>8} MB  VRAM {:>8} MB",
-                            row.pid, row.name, row.ram_mb, row.vram_mb
-                        ),
-                    )
-                    .clicked()
-                {
+                if process_link(
+                    ui,
+                    app,
+                    row.pid,
+                    format!(
+                        "PID {:>6}  {:<28} RAM {:>8} MB  VRAM {:>8} MB",
+                        row.pid, row.name, row.ram_mb, row.vram_mb
+                    ),
+                ) {
                     *action = DetailAction::Select(row.pid);
                 }
             });
@@ -398,10 +370,4 @@ fn collect_child_rows(
         }
         collect_child_rows(app, child_pid, depth + 1, visited, rows);
     }
-}
-
-fn metric(ui: &mut egui::Ui, label: &str, value: String) {
-    ui.separator();
-    ui.label(label);
-    ui.monospace(value);
 }

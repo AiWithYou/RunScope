@@ -1,24 +1,46 @@
 use std::path::Path;
 
-pub fn install_japanese_fonts(ctx: &egui::Context) {
-    let Some(bytes) = read_japanese_font() else {
-        return;
-    };
-
+pub fn install(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "runscope_japanese".to_string(),
-        egui::FontData::from_owned(bytes),
-    );
-
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .push("runscope_japanese".to_string());
+    let proportional = egui::FontFamily::Proportional;
+    let mono = egui::FontFamily::Monospace;
+    for (family, path) in [
+        (&proportional, r"C:\Windows\Fonts\segoeui.ttf"),
+        (&mono, r"C:\Windows\Fonts\consola.ttf"),
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert(path.into(), egui::FontData::from_owned(bytes));
+            fonts
+                .families
+                .entry(family.clone())
+                .or_default()
+                .insert(0, path.into());
+        }
     }
-
+    if let Some(bytes) = read_japanese_font() {
+        fonts
+            .font_data
+            .insert("japanese".into(), egui::FontData::from_owned(bytes));
+        for family in [&proportional, &mono] {
+            fonts
+                .families
+                .entry(family.clone())
+                .or_default()
+                .push("japanese".into());
+        }
+    }
+    let mut heading = fonts.families[&proportional].clone();
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf") {
+        fonts
+            .font_data
+            .insert("semibold".into(), egui::FontData::from_owned(bytes));
+        heading.insert(0, "semibold".into());
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("heading".into()), heading);
     ctx.set_fonts(fonts);
 }
 

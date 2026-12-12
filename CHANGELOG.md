@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Pin a snapshot across reloads and automatic refreshes. Inspect exited processes and their baseline memory without making historical PIDs actionable. Unpin to compare the two latest snapshots again.
+- Fit all compact columns at 900 px, show relative RAM and VRAM bars, distinguish unknown VRAM totals from zero, and open the detail panel only on selection.
+
 - Open Flight Recorder and stop recording from the inspector toolbar. The table keeps its headers visible and shows the active sort direction. Escape dismisses a confirmation or secondary window before table shortcuts resume.
 - Cache filtered rows and NVML sessions, query working directories on demand, and limit single-process action checks to the selected PID. Remove the unused CSV parser dependency.
 
