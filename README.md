@@ -6,7 +6,7 @@
 通常起動は従来どおり手動ロードです。v2では「止まった後に何も分からない」を減らすため、
 対象プロセスと子プロセスのRAM・既知VRAM・CPU・I/Oを時系列で記録できます。
 
-## 作業前と比べる（開発版）
+## 作業前と比べる（v2.1.0）
 
 1. **Load snapshot**（F5）で作業前の状態を読み込み、**Pin baseline** で固定します。
 2. モデルの読み込みや生成を実行し、F5で更新します。自動更新中も比較先は固定されます。
@@ -519,7 +519,7 @@ To save the normal-renderer output as a BMP (with `--load`, capture occurs after
 14. Use `Settings` for detailed configuration.
 15. For a timeline, open `Flight Recorder` from the toolbar, select a scope, and start recording. Press `Stop` on the same toolbar to finish.
 
-## Compare with a fixed baseline (development build)
+## Compare with a fixed baseline (v2.1.0)
 
 Select **Load snapshot → Pin baseline** before starting a workload. Reload with F5 or enable auto refresh. Sort by **VRAM growth** or **RAM growth** and use **New / Changed** to narrow down the results. On smaller windows, **More** contains the Codex/Claude and heavy memory filters.
 

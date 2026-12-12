@@ -1,12 +1,22 @@
 # Changelog
 
-## Unreleased
+## 2.1.0 — 2026-12-12
 
-- Pin a snapshot across reloads and automatic refreshes. Inspect exited processes and their baseline memory without making historical PIDs actionable. Unpin to compare the two latest snapshots again.
-- Fit all compact columns at 900 px, show relative RAM and VRAM bars, distinguish unknown VRAM totals from zero, and open the detail panel only on selection.
+### 作業前と現在のメモリ使用量を比較
 
-- Open Flight Recorder and stop recording from the inspector toolbar. The table keeps its headers visible and shows the active sort direction. Escape dismisses a confirmation or secondary window before table shortcuts resume.
-- Cache filtered rows and NVML sessions, query working directories on demand, and limit single-process action checks to the selected PID. Remove the unused CSV parser dependency.
+作業前に **Load snapshot → Pin baseline** で比較の基準を固定します。モデルを読み込んだ後に **F5** で更新し、**VRAM growth** で並べると、どのプロセスでVRAMが増えたかを確認できます。**Unpin baseline** で直近2回の比較に戻ります。
+
+- **new / changed / exited** の件数をクリックすると、終了したプロセスの名前、PID、基準時点のメモリ使用量を確認できます。
+- コンパクト表示では幅900pxで全7列が収まります。行を選ぶと詳細が開き、**Deselect** で一覧を広げられます。
+- 上部から **Flight Recorder** を開き、**Stop** で記録を停止できます。記録中に別の行を選んでも、記録対象の表示を維持します。
+
+### Changes
+
+- Pin a baseline across manual or automatic refreshes. Sort by RAM or VRAM growth and inspect a read-only list of processes missing since the baseline. Unpin to compare the two latest snapshots.
+- Fit all seven compact columns at 900 px. Keep headers visible, show the sort direction, and scale each memory bar to its column's largest visible value. Unknown VRAM totals show as N/A.
+- Open details on selection and access Flight Recorder from the toolbar. Keep the recorded tree's root visible when the inspector selection changes.
+- Cache filtered rows and NVML sessions, query working directories on demand, and limit single-process action checks to the selected PID.
+- Update locked dependencies including `serde_json` and `url` for the Windows dependency audit.
 
 ## 2.0.0 — 2026-09-10
 
