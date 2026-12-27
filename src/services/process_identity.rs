@@ -145,11 +145,15 @@ pub(crate) fn process_start_time_from_handle(
 pub(crate) fn system_time_from_filetime(
     creation: windows::Win32::Foundation::FILETIME,
 ) -> anyhow::Result<SystemTime> {
+    system_time_from_ticks(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
+}
+
+#[cfg(windows)]
+fn system_time_from_ticks(ticks: u64) -> anyhow::Result<SystemTime> {
     const WINDOWS_TO_UNIX_SECONDS: u64 = 11_644_473_600;
     const TICKS_PER_SECOND: u64 = 10_000_000;
     const NANOS_PER_TICK: u64 = 100;
 
-    let ticks = ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
     let unix_ticks = ticks
         .checked_sub(WINDOWS_TO_UNIX_SECONDS * TICKS_PER_SECOND)
         .context("invalid Windows process creation time")?;
@@ -158,6 +162,141 @@ pub(crate) fn system_time_from_filetime(
     UNIX_EPOCH
         .checked_add(duration)
         .context("Windows process creation time is out of range")
+}
+
+/// All fields come from the same SystemProcessInformation entry, including for
+/// processes that cannot be opened. Never use this in place of handle validation.
+#[cfg(windows)]
+#[derive(Debug, Default)]
+pub(crate) struct ProcessSample {
+    pub pid: u32,
+    pub parent_pid: Option<u32>,
+    pub name: String,
+    pub start_time: Option<SystemTime>,
+    pub ram_bytes: u64,
+    pub virtual_memory_bytes: u64,
+    pub cpu_ticks: u64,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+}
+
+/// Keep an aligned buffer across ticks. Only retry if the process list outgrows it.
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct ProcessTable {
+    buffer: Vec<u64>,
+}
+
+#[cfg(windows)]
+impl ProcessTable {
+    pub fn sample(&mut self) -> anyhow::Result<Vec<ProcessSample>> {
+        use windows::Wdk::System::SystemInformation::{
+            NtQuerySystemInformation, SystemProcessInformation,
+        };
+        use windows::Win32::Foundation::STATUS_INFO_LENGTH_MISMATCH;
+
+        let mut bytes = size_of_val(self.buffer.as_slice()).max(1024 * 1024);
+        loop {
+            anyhow::ensure!(bytes <= 128 * 1024 * 1024, "process table exceeded 128 MiB");
+            self.buffer.resize(bytes.div_ceil(size_of::<u64>()), 0);
+            let mut used = 0;
+            // SAFETY: the buffer is aligned and writable for at least 'bytes' bytes.
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    SystemProcessInformation,
+                    self.buffer.as_mut_ptr().cast(),
+                    bytes as u32,
+                    &mut used,
+                )
+            };
+            if status == STATUS_INFO_LENGTH_MISMATCH {
+                bytes = (bytes * 2).max(used as usize);
+                continue;
+            }
+            status
+                .ok()
+                .context("failed to query the Windows process table")?;
+            anyhow::ensure!(used as usize <= bytes, "invalid process table length");
+            // SAFETY: the zero-initialized storage covers the checked result length.
+            let data = unsafe {
+                std::slice::from_raw_parts(self.buffer.as_ptr().cast::<u8>(), used as usize)
+            };
+            return parse_process_table(data);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn parse_process_table(mut data: &[u8]) -> anyhow::Result<Vec<ProcessSample>> {
+    use ntapi::ntexapi::SYSTEM_PROCESS_INFORMATION as Info;
+    use std::mem::offset_of;
+
+    // The binding ends with a one-element flexible thread array. A process may
+    // have no threads, so only require (and read) the fixed portion of each entry.
+    const HEADER: usize = offset_of!(Info, Threads);
+    let mut rows = Vec::new();
+    loop {
+        anyhow::ensure!(data.len() >= HEADER, "truncated process table header");
+        macro_rules! field {
+            ($ty:ty, $($name:tt)+) => {{
+                const OFFSET: usize = offset_of!(Info, $($name)+);
+                const { assert!(OFFSET + size_of::<$ty>() <= HEADER) };
+                <$ty>::from_ne_bytes(*data[OFFSET..].first_chunk().unwrap())
+            }};
+        }
+        let next = field!(u32, NextEntryOffset) as usize;
+        let len = if next == 0 { data.len() } else { next };
+        anyhow::ensure!(
+            (HEADER..=data.len()).contains(&len),
+            "invalid process table offset"
+        );
+        let pid = u32::try_from(field!(usize, UniqueProcessId))?;
+        let parent = u32::try_from(field!(usize, InheritedFromUniqueProcessId))?;
+        let name_len = field!(u16, ImageName.Length) as usize;
+        let name = if name_len == 0 {
+            match pid {
+                0 => "Idle".to_string(),
+                4 => "System".to_string(),
+                _ => format!("<no name> Process {pid}"),
+            }
+        } else {
+            // ImageName is an absolute pointer into the entry. Validate the range
+            // against the returned bytes instead of dereferencing that pointer.
+            let offset = field!(usize, ImageName.Buffer)
+                .checked_sub(data.as_ptr() as usize)
+                .context("invalid process image pointer")?;
+            anyhow::ensure!(
+                offset >= HEADER && name_len.is_multiple_of(2),
+                "invalid process image"
+            );
+            let bytes = data[..len]
+                .get(offset..)
+                .and_then(|tail| tail.get(..name_len))
+                .context("truncated process image")?;
+            char::decode_utf16(
+                bytes
+                    .chunks_exact(2)
+                    .map(|w| u16::from_ne_bytes([w[0], w[1]])),
+            )
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
+        };
+        rows.push(ProcessSample {
+            pid,
+            parent_pid: (parent != 0).then_some(parent),
+            name,
+            start_time: system_time_from_ticks(field!(u64, CreateTime)).ok(),
+            ram_bytes: field!(usize, WorkingSetSize) as u64,
+            virtual_memory_bytes: field!(usize, VirtualSize) as u64,
+            cpu_ticks: field!(u64, KernelTime).saturating_add(field!(u64, UserTime)),
+            read_bytes: field!(u64, ReadTransferCount),
+            write_bytes: field!(u64, WriteTransferCount),
+        });
+        if next == 0 {
+            return Ok(rows);
+        }
+        data = &data[next..];
+    }
 }
 
 #[cfg(test)]
@@ -263,6 +402,52 @@ mod tests {
         let right = process(10, "python.exe", None, 100);
 
         assert!(same_process(&left, &right));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_table_preserves_exact_handle_creation_time_and_metrics() {
+        let mut table = ProcessTable::default();
+        let pid = std::process::id();
+        let exact = process_start_time(pid).unwrap();
+        for _ in 0..2 {
+            let entries = table.sample().unwrap();
+            let current = entries.iter().find(|row| row.pid == pid).unwrap();
+            assert_eq!(current.start_time, Some(exact));
+            assert_eq!(
+                current.name,
+                std::env::current_exe()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+            );
+            assert!(current.ram_bytes > 0 && current.virtual_memory_bytes > 0);
+            assert!(entries
+                .iter()
+                .any(|row| row.pid == 4 && row.name == "System"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_table_rejects_truncated_headers_offsets_and_image_pointers() {
+        use ntapi::ntexapi::SYSTEM_PROCESS_INFORMATION as Info;
+        use std::mem::offset_of;
+
+        const HEADER: usize = offset_of!(Info, Threads);
+        let mut bytes = [0_u8; HEADER];
+        assert!(parse_process_table(&bytes[..HEADER - 1]).is_err());
+        for next in [1_u32, HEADER as u32, u32::MAX] {
+            bytes[..4].copy_from_slice(&next.to_ne_bytes());
+            assert!(parse_process_table(&bytes).is_err());
+        }
+        bytes[..4].fill(0);
+        let idle = parse_process_table(&bytes).unwrap();
+        assert_eq!(idle[0].start_time, None);
+        assert_eq!(idle[0].name, "Idle");
+        bytes[offset_of!(Info, ImageName.Length)] = 2;
+        assert!(parse_process_table(&bytes).is_err());
     }
 
     #[cfg(windows)]
