@@ -2,62 +2,99 @@ use crate::model::{ProcessInfo, ProcessScope};
 use crate::services::protection;
 use crate::settings::Settings;
 use std::collections::HashMap;
+use std::time::SystemTime;
 
 pub fn assign_scopes(processes: &mut [ProcessInfo], settings: &Settings) {
-    let python_keywords = lowercase_keywords(&settings.python_keywords);
-    let codex_root_keywords = lowercase_keywords(&settings.codex_root_keywords);
-    let mut python_related = Vec::with_capacity(processes.len());
-    let ancestry = processes
-        .iter()
-        .map(|process| {
-            python_related.push(is_python_related(process, &python_keywords));
-            (
-                process.pid,
-                AncestryNode {
-                    parent_pid: process.parent_pid,
-                    root_candidate: is_root_candidate(process, &codex_root_keywords),
-                },
-            )
-        })
-        .collect::<HashMap<_, _>>();
-    let current_pid = std::process::id();
-    for (p, python_related) in processes.iter_mut().zip(python_related) {
-        p.protection_reason = None;
-        if p.pid == current_pid {
-            p.protected = true;
-            p.protection_reason = Some("Current RunScope process".to_string());
-        } else if protection::is_critical(&p.name) {
-            p.protected = true;
-            p.protection_reason = Some("Built-in critical process".to_string());
-        } else if protection::is_configured(&p.name, settings) {
-            p.protected = true;
-            p.protection_reason = Some("Configured protected process name".to_string());
-        } else {
-            p.protected = false;
+    ScopeCache::default().assign(processes, settings);
+}
+
+#[derive(Default)]
+pub(crate) struct ScopeCache {
+    settings: Option<Settings>,
+    python_keywords: Vec<String>,
+    codex_root_keywords: Vec<String>,
+    previous: HashMap<u32, AncestryNode>,
+}
+
+impl ScopeCache {
+    pub fn assign(&mut self, processes: &mut [ProcessInfo], settings: &Settings) {
+        // Each generation owns the entire cache. Compare the actual rules once
+        // per tick so changes cannot be missed through hash collisions.
+        if self.settings.as_ref().is_none_or(|old| {
+            old.python_keywords != settings.python_keywords
+                || old.codex_root_keywords != settings.codex_root_keywords
+                || old.protected_process_names != settings.protected_process_names
+        }) {
+            self.previous.clear();
+            self.python_keywords = lowercase_keywords(&settings.python_keywords);
+            self.codex_root_keywords = lowercase_keywords(&settings.codex_root_keywords);
+            self.settings = Some(settings.clone());
         }
-        p.python_related = python_related;
-        p.codex_related = is_codex_related(p.pid, &ancestry);
-        let gpu_active = p.is_gpu_active();
-        p.scope = if p.protected {
-            ProcessScope::Protected
-        } else if p.codex_related && gpu_active {
-            ProcessScope::CodexGpu
-        } else if p.codex_related {
-            ProcessScope::CodexTerminal
-        } else if gpu_active {
-            ProcessScope::GpuActive
-        } else if p.python_related {
-            ProcessScope::Python
-        } else {
-            ProcessScope::Normal
-        };
+
+        let mut ancestry = HashMap::with_capacity(processes.len());
+        for p in processes.iter_mut() {
+            let mut node = self
+                .previous
+                .remove(&p.pid)
+                .filter(|entry| {
+                    p.start_time.is_some()
+                        && entry.start_time == p.start_time
+                        && entry.name == p.name
+                })
+                .unwrap_or_else(|| AncestryNode {
+                    start_time: p.start_time,
+                    name: p.name.clone(),
+                    parent_pid: p.parent_pid,
+                    root_candidate: is_root_candidate(p, &self.codex_root_keywords),
+                    python_related: is_python_related(p, &self.python_keywords),
+                    protection_reason: protection_reason(p, settings),
+                });
+            node.parent_pid = p.parent_pid;
+            p.python_related = node.python_related;
+            p.protected = node.protection_reason.is_some();
+            p.protection_reason = node.protection_reason.map(str::to_owned);
+            ancestry.insert(p.pid, node);
+        }
+        // A parent can disappear or a GPU context can change on a cache hit.
+        for p in processes {
+            p.codex_related = is_codex_related(p.pid, &ancestry);
+            p.scope = if p.protected {
+                ProcessScope::Protected
+            } else if p.codex_related && p.is_gpu_active() {
+                ProcessScope::CodexGpu
+            } else if p.codex_related {
+                ProcessScope::CodexTerminal
+            } else if p.is_gpu_active() {
+                ProcessScope::GpuActive
+            } else if p.python_related {
+                ProcessScope::Python
+            } else {
+                ProcessScope::Normal
+            };
+        }
+        self.previous = ancestry;
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+fn protection_reason(p: &ProcessInfo, settings: &Settings) -> Option<&'static str> {
+    if p.pid == std::process::id() {
+        Some("Current RunScope process")
+    } else if protection::is_critical(&p.name) {
+        Some("Built-in critical process")
+    } else if protection::is_configured(&p.name, settings) {
+        Some("Configured protected process name")
+    } else {
+        None
+    }
+}
+
 struct AncestryNode {
+    start_time: Option<SystemTime>,
+    name: String,
     parent_pid: Option<u32>,
     root_candidate: bool,
+    python_related: bool,
+    protection_reason: Option<&'static str>,
 }
 
 fn is_python_related(p: &ProcessInfo, python_keywords: &[String]) -> bool {
@@ -145,6 +182,76 @@ fn is_codex_related(pid: u32, ancestry: &HashMap<u32, AncestryNode>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn cache_invalidates_each_classification_setting() {
+        let mut cache = ScopeCache::default();
+        let mut settings = Settings::default();
+        let mut row = ProcessInfo {
+            pid: 999_999,
+            name: "worker.exe".into(),
+            command_line: Some("--serve".into()),
+            start_time: Some(UNIX_EPOCH),
+            ..Default::default()
+        };
+        let mut classify = |settings: &Settings| {
+            cache.assign(std::slice::from_mut(&mut row), settings);
+            row.scope
+        };
+        assert_eq!(classify(&settings), ProcessScope::Normal);
+        settings.python_keywords.push("--SERVE".into());
+        assert_eq!(classify(&settings), ProcessScope::Python);
+        settings.codex_root_keywords.push("worker.exe".into());
+        assert_eq!(classify(&settings), ProcessScope::CodexTerminal);
+        settings.protected_process_names.push("WORKER.EXE".into());
+        assert_eq!(classify(&settings), ProcessScope::Protected);
+        assert_eq!(classify(&Settings::default()), ProcessScope::Normal);
+        assert!(row.protection_reason.is_none());
+    }
+
+    #[test]
+    fn warm_cache_tracks_gpu_changes_parent_exit_and_pid_reuse() {
+        let mut cache = ScopeCache::default();
+        let settings = Settings::default();
+        let mut rows = [
+            ProcessInfo {
+                pid: 10,
+                name: "cmd.exe".into(),
+                start_time: Some(UNIX_EPOCH),
+                ..Default::default()
+            },
+            ProcessInfo {
+                pid: 20,
+                parent_pid: Some(10),
+                name: "worker.exe".into(),
+                start_time: Some(UNIX_EPOCH),
+                ..Default::default()
+            },
+        ];
+        cache.assign(&mut rows, &settings);
+        assert_eq!(rows[1].scope, ProcessScope::CodexTerminal);
+        rows[1].gpu = Some(Default::default());
+        cache.assign(&mut rows, &settings);
+        assert_eq!(rows[1].scope, ProcessScope::CodexGpu);
+        cache.assign(&mut rows[1..], &settings);
+        assert_eq!(rows[1].scope, ProcessScope::GpuActive);
+        assert!(!cache.previous.contains_key(&10));
+        rows[1].gpu = None;
+        rows[1].start_time = Some(UNIX_EPOCH + Duration::from_nanos(100));
+        rows[1].command_line = Some("uvicorn".into());
+        cache.assign(&mut rows[1..], &settings);
+        assert_eq!(rows[1].scope, ProcessScope::Python);
+        rows[1].name = "lsass.exe".into();
+        cache.assign(&mut rows[1..], &settings);
+        assert_eq!(rows[1].scope, ProcessScope::Protected);
+        rows[1].command_line = None;
+        rows[1].start_time = None;
+        cache.assign(&mut rows[1..], &settings);
+        rows[1].name = "worker.exe".into();
+        cache.assign(&mut rows[1..], &settings);
+        assert_eq!(rows[1].scope, ProcessScope::Normal);
+    }
 
     #[test]
     fn propagates_root_classification_to_descendants_without_process_clones() {

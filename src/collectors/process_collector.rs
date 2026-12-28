@@ -8,15 +8,37 @@ use anyhow::{bail, Context};
 use std::collections::HashMap;
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
-use std::time::UNIX_EPOCH;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{ProcessRefreshKind, System, UpdateKind};
 
-/// Retains sysinfo's process and CPU baselines between samples. UI rendering never polls it.
+/// Owns one stream of samples. Action confirmation never consults these caches.
 #[derive(Default)]
 pub struct ProcessCollector {
     system: System,
-    previous_identities: HashMap<u32, PreviousProcess>,
+    table: process_identity::ProcessTable,
+    history: ProcessHistory,
+    scopes: scope_detector::ScopeCache,
+}
+
+#[derive(Default)]
+struct ProcessHistory {
+    previous: HashMap<u32, CachedProcess>,
+    sampled_at: Option<Instant>,
+    cwd_system: Option<System>,
+}
+
+struct CachedProcess {
+    start_time: SystemTime,
+    cpu_ticks: u64,
+    // None is a cached negative result. Do not retry protected processes every tick.
+    metadata: Option<ProcessMetadata>,
+}
+
+#[derive(Default)]
+struct ProcessMetadata {
+    command_line: Option<String>,
+    exe_path: Option<String>,
+    cwd_unavailable: bool,
 }
 
 #[derive(Default)]
@@ -44,25 +66,32 @@ impl ProcessCollector {
         include_cwd: bool,
     ) -> anyhow::Result<ProcessSnapshot> {
         let total_started = Instant::now();
-        let aux_started = std::time::SystemTime::now();
-        // Collect process metadata while the two independent collectors are running.
-        let (mut processes, process_elapsed, vram, listeners) = thread::scope(|scope| {
+        let aux_started = SystemTime::now();
+        let (processes, process_elapsed, vram, listeners) = thread::scope(|scope| {
             let vram_worker = scope.spawn(|| {
                 let started = Instant::now();
                 (collect_vram(), started.elapsed())
             });
-            let listener_worker = scope.spawn(|| {
-                let started = Instant::now();
-                (collect_listeners(), started.elapsed())
-            });
             let started = Instant::now();
-            let processes = collect_process_infos(
-                &mut self.system,
-                telemetry,
-                include_cwd,
-                &mut self.previous_identities,
-                None,
-            );
+            let listeners = std::panic::catch_unwind(collect_listeners).unwrap_or_else(|_| {
+                (
+                    HashMap::new(),
+                    "Local listeners unavailable: collector panicked".into(),
+                )
+            });
+            let listeners = (listeners, started.elapsed());
+            let started = Instant::now();
+            let processes = self.table.sample().map(|samples| {
+                let mut processes = self.history.update(
+                    samples,
+                    Instant::now(),
+                    telemetry,
+                    include_cwd,
+                    ProcessMetadata::read,
+                );
+                link_process_tree(&mut processes);
+                processes
+            });
             let elapsed = started.elapsed();
             let vram = vram_worker.join().unwrap_or_else(|_| {
                 (
@@ -73,17 +102,9 @@ impl ProcessCollector {
                     Duration::ZERO,
                 )
             });
-            let listeners = listener_worker.join().unwrap_or_else(|_| {
-                (
-                    (
-                        HashMap::new(),
-                        "Local listeners unavailable: collector worker panicked".to_string(),
-                    ),
-                    Duration::ZERO,
-                )
-            });
             (processes, elapsed, vram, listeners)
         });
+        let mut processes = processes?;
         let ((mut vram_by_pid, vram_status), vram_elapsed) = vram;
         let ((mut listeners_by_pid, listener_status), listener_elapsed) = listeners;
         attach_auxiliary_data(
@@ -92,7 +113,7 @@ impl ProcessCollector {
             &mut vram_by_pid,
             &mut listeners_by_pid,
         );
-        scope_detector::assign_scopes(&mut processes, settings);
+        self.scopes.assign(&mut processes, settings);
         let system_memory = if telemetry {
             self.system.refresh_memory();
             Some(SystemMemory {
@@ -117,6 +138,231 @@ impl ProcessCollector {
             ),
         })
     }
+}
+
+impl ProcessHistory {
+    fn update(
+        &mut self,
+        samples: Vec<process_identity::ProcessSample>,
+        now: Instant,
+        telemetry: bool,
+        include_cwd: bool,
+        mut inspect: impl FnMut(u32, SystemTime) -> Option<ProcessMetadata>,
+    ) -> Vec<ProcessInfo> {
+        let interval = self
+            .sampled_at
+            .and_then(|last| now.checked_duration_since(last));
+        self.sampled_at = telemetry.then_some(now);
+        if !include_cwd {
+            self.cwd_system = None;
+        }
+        let mut next = HashMap::with_capacity(samples.len());
+        let mut rows = Vec::with_capacity(samples.len());
+        for sample in samples {
+            let pid = sample.pid;
+            let mut row = ProcessInfo {
+                pid,
+                parent_pid: sample.parent_pid,
+                name: sample.name,
+                start_time: sample.start_time,
+                ram_bytes: sample.ram_bytes,
+                virtual_memory_bytes: sample.virtual_memory_bytes,
+                telemetry: telemetry.then_some(ProcessTelemetry {
+                    cpu_percent: None,
+                    read_bytes_total: sample.read_bytes,
+                    write_bytes_total: sample.write_bytes,
+                }),
+                cwd_queried: include_cwd,
+                ..Default::default()
+            };
+            // Without an exact start time show the current kernel row only. Never
+            // inherit command lines, paths, handles or CPU deltas by PID alone.
+            // PID 0 accumulates idle time, not work. Including its ticks would
+            // inflate the recorder's CPU totals even when the machine is idle.
+            if let Some(start_time) = sample.start_time.filter(|_| pid != 0) {
+                let mut metadata = match self
+                    .previous
+                    .remove(&pid)
+                    .filter(|p| p.start_time == start_time)
+                {
+                    Some(previous) => {
+                        if let (Some(stats), Some(interval)) = (&mut row.telemetry, interval) {
+                            stats.cpu_percent =
+                                cpu_percent(previous.cpu_ticks, sample.cpu_ticks, interval);
+                        }
+                        previous.metadata
+                    }
+                    None => {
+                        // Never ask a retained sysinfo handle about a new PID owner.
+                        if self.cwd_system.as_ref().is_some_and(|system| {
+                            system.process(sysinfo::Pid::from_u32(pid)).is_some()
+                        }) {
+                            self.cwd_system = None;
+                        }
+                        inspect(pid, start_time)
+                    }
+                };
+                if let Some(data) = &mut metadata {
+                    row.command_line = data.command_line.clone();
+                    row.exe_path = data.exe_path.clone();
+                    if include_cwd && !data.cwd_unavailable {
+                        let system = self.cwd_system.get_or_insert_with(System::new);
+                        row.cwd = refresh_cwd(system, pid, start_time);
+                        data.cwd_unavailable = row.cwd.is_none();
+                    }
+                }
+                next.insert(
+                    pid,
+                    CachedProcess {
+                        start_time,
+                        cpu_ticks: sample.cpu_ticks,
+                        metadata,
+                    },
+                );
+            }
+            rows.push(row);
+        }
+        // sysinfo 0.30 has no individual removal API. Bound departed handles
+        // without forcing another whole-machine enumeration to prune the map.
+        if self.cwd_system.as_ref().is_some_and(|system| {
+            system
+                .processes()
+                .keys()
+                .filter(|pid| !next.contains_key(&pid.as_u32()))
+                .nth(31)
+                .is_some()
+        }) {
+            self.cwd_system = None;
+        }
+        self.previous = next;
+        rows
+    }
+}
+
+fn cpu_percent(previous: u64, current: u64, interval: Duration) -> Option<f32> {
+    // Windows kernel + user time is in 100 ns ticks. One busy logical CPU is 100%.
+    let ticks = current.checked_sub(previous)?;
+    (!interval.is_zero()).then(|| (ticks as f64 / 100_000.0 / interval.as_secs_f64()) as f32)
+}
+
+impl ProcessMetadata {
+    fn read(pid: u32, start_time: SystemTime) -> Option<Self> {
+        use windows::core::{Owned, PWSTR};
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        // Bind both lookups to the exact owner, even if the PID is recycled
+        // after the system snapshot. No VM_READ access or PEB walks are needed.
+        let handle =
+            unsafe { Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?) };
+        if process_identity::process_start_time_from_handle(*handle, pid).ok()? != start_time {
+            return None;
+        }
+        let mut buffer = ImageBuffer::default();
+        let mut len = buffer.text.len() as u32;
+        let exe_path = unsafe {
+            QueryFullProcessImageNameW(
+                *handle,
+                Default::default(),
+                PWSTR(buffer.text.as_mut_ptr()),
+                &mut len,
+            )
+        }
+        .ok()
+        .and_then(|()| buffer.text.get(..len as usize))
+        .and_then(|text| non_empty(String::from_utf16_lossy(text)));
+        let command_line = buffer.command_line(*handle);
+        if command_line.is_none() && exe_path.is_none() {
+            return None;
+        }
+        Some(Self {
+            command_line,
+            exe_path,
+            cwd_unavailable: false,
+        })
+    }
+}
+
+// ProcessCommandLineInformation returns a UNICODE_STRING followed by its UTF-16 text.
+#[repr(C)]
+struct ImageBuffer {
+    header: windows::Win32::Foundation::UNICODE_STRING,
+    text: [u16; 32_768],
+}
+
+impl Default for ImageBuffer {
+    fn default() -> Self {
+        Self {
+            header: Default::default(),
+            text: [0; 32_768],
+        }
+    }
+}
+
+impl ImageBuffer {
+    fn command_line(&mut self, handle: windows::Win32::Foundation::HANDLE) -> Option<String> {
+        use windows::core::{Owned, PCWSTR};
+        use windows::Wdk::System::Threading::{
+            NtQueryInformationProcess, ProcessCommandLineInformation,
+        };
+        use windows::Win32::Foundation::HLOCAL;
+        use windows::Win32::UI::Shell::CommandLineToArgvW;
+
+        let mut used = 0;
+        // SAFETY: repr(C) gives the native header its required alignment and
+        // the supplied size includes storage for the longest UNICODE_STRING.
+        unsafe {
+            NtQueryInformationProcess(
+                handle,
+                ProcessCommandLineInformation,
+                std::ptr::from_mut(self).cast(),
+                size_of::<Self>() as u32,
+                &mut used,
+            )
+        }
+        .ok()
+        .ok()?;
+        let bytes = self.header.Length as usize;
+        if bytes == 0
+            || !bytes.is_multiple_of(2)
+            || self.header.Buffer.0 != self.text.as_mut_ptr()
+            || (used as usize) < std::mem::offset_of!(Self, text) + bytes
+            || self.text[0] == 0
+        {
+            return None;
+        }
+        self.text[bytes / 2] = 0;
+        // Keep the same argument splitting as sysinfo. CommandLineToArgvW
+        // returns one LocalFree allocation holding all the argument strings.
+        let mut count = 0;
+        unsafe {
+            let argv = CommandLineToArgvW(PCWSTR(self.text.as_ptr()), &mut count);
+            if argv.is_null() {
+                return None;
+            }
+            let _args = Owned::new(HLOCAL(argv.cast()));
+            let args = std::slice::from_raw_parts(argv, count.try_into().ok()?);
+            non_empty(
+                args.iter()
+                    .map(|arg| String::from_utf16_lossy(arg.as_wide()))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        }
+    }
+}
+
+fn refresh_cwd(system: &mut System, pid: u32, start_time: SystemTime) -> Option<String> {
+    let key = sysinfo::Pid::from_u32(pid);
+    let opening = system.process(key).is_none();
+    let refresh = ProcessRefreshKind::new().with_cwd(UpdateKind::Always);
+    if !system.refresh_process_specifics(key, refresh)
+        || (opening && process_identity::process_start_time(pid).ok() != Some(start_time))
+    {
+        return None;
+    }
+    Some(system.process(key)?.cwd()?.to_string_lossy().into_owned())
 }
 
 fn duration_text(duration: Duration) -> String {
@@ -175,8 +421,7 @@ fn action_processes(settings: &Settings, pid: Option<u32>) -> anyhow::Result<Vec
     let aux_started = std::time::SystemTime::now();
     let mut listeners = local_listeners::collect_local_listeners()
         .context("failed to collect local listeners for action confirmation")?;
-    let mut processes =
-        collect_process_infos(&mut System::new(), false, false, &mut HashMap::new(), pid);
+    let mut processes = collect_action_process_infos(pid);
     attach_auxiliary_data(
         &mut processes,
         aux_started,
@@ -209,23 +454,14 @@ pub fn query_process_cwd(
     (process_identity::process_start_time(pid).ok()? == expected).then_some(cwd)
 }
 
-fn collect_process_infos(
-    system: &mut System,
-    telemetry: bool,
-    include_cwd: bool,
-    previous_identities: &mut HashMap<u32, PreviousProcess>,
-    target: Option<u32>,
-) -> Vec<ProcessInfo> {
-    let mut refresh = ProcessRefreshKind::new()
+// Explicit actions require a fresh, independent reading and exact handle queries.
+fn collect_action_process_infos(target: Option<u32>) -> Vec<ProcessInfo> {
+    let mut system = System::new();
+    let mut previous_identities = HashMap::new();
+    let refresh = ProcessRefreshKind::new()
         .with_memory()
-        .with_cmd(UpdateKind::OnlyIfNotSet)
-        .with_exe(UpdateKind::OnlyIfNotSet);
-    if include_cwd {
-        refresh = refresh.with_cwd(UpdateKind::Always);
-    }
-    if telemetry {
-        refresh = refresh.with_cpu().with_disk_usage();
-    }
+        .with_cmd(UpdateKind::Always)
+        .with_exe(UpdateKind::Always);
     let collection_started = std::time::SystemTime::now();
     if let Some(pid) = target {
         system.refresh_process_specifics(sysinfo::Pid::from_u32(pid), refresh);
@@ -235,7 +471,6 @@ fn collect_process_infos(
 
     let mut processes = Vec::with_capacity(system.processes().len());
 
-    previous_identities.retain(|pid, _| system.process(sysinfo::Pid::from_u32(*pid)).is_some());
     for (pid, process) in system.processes() {
         let pid_u32 = pid.as_u32();
         let start_time = process_identity::process_start_time(pid_u32).ok();
@@ -245,8 +480,8 @@ fn collect_process_infos(
             start_time,
             collection_started,
             refresh,
-            telemetry,
-            include_cwd,
+            false,
+            false,
         ) {
             processes.push(row);
         }
@@ -258,10 +493,15 @@ fn collect_process_infos(
         }
         return processes;
     }
-    retain_verified_parent_relations(&mut processes);
+    link_process_tree(&mut processes);
+    processes
+}
+
+fn link_process_tree(processes: &mut [ProcessInfo]) {
+    retain_verified_parent_relations(processes);
 
     let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
-    for process in &processes {
+    for process in processes.iter() {
         if let Some(parent_pid) = process.parent_pid {
             children_by_parent
                 .entry(parent_pid)
@@ -287,8 +527,6 @@ fn collect_process_infos(
         processes[index].parent_name = parent_name;
         processes[index].children = children;
     }
-
-    processes
 }
 
 fn collect_process_row(
@@ -565,6 +803,137 @@ fn retain_verified_parent_relations(processes: &mut [ProcessInfo]) {
 mod tests {
     use super::*;
 
+    fn sample(
+        pid: u32,
+        start_time: Option<SystemTime>,
+        ticks: u64,
+    ) -> process_identity::ProcessSample {
+        process_identity::ProcessSample {
+            pid,
+            name: "worker.exe".into(),
+            start_time,
+            ram_bytes: ticks,
+            virtual_memory_bytes: ticks * 2,
+            cpu_ticks: ticks,
+            read_bytes: ticks * 3,
+            write_bytes: ticks * 4,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn caches_metadata_and_denied_lookups_but_refreshes_live_counters() {
+        let mut history = ProcessHistory::default();
+        let now = Instant::now();
+        let start = Some(UNIX_EPOCH);
+        let mut reads = Vec::new();
+        let mut inspect = |pid, _| {
+            reads.push(pid);
+            (pid == 11).then(|| ProcessMetadata {
+                command_line: Some("worker.exe --run".into()),
+                exe_path: Some(r"C:\worker.exe".into()),
+                ..Default::default()
+            })
+        };
+        for step in 0..3 {
+            let ticks = step * 5_000_000;
+            let rows = history.update(
+                vec![
+                    sample(11, start, ticks),
+                    sample(22, start, ticks),
+                    sample(33, None, ticks),
+                ],
+                now + Duration::from_secs(step),
+                true,
+                false,
+                &mut inspect,
+            );
+            assert_eq!(rows[0].command_line.as_deref(), Some("worker.exe --run"));
+            assert_eq!(rows[0].exe_path.as_deref(), Some(r"C:\worker.exe"));
+            assert_eq!(rows[0].ram_bytes, ticks);
+            assert_eq!(rows[0].virtual_memory_bytes, ticks * 2);
+            let stats = rows[0].telemetry.as_ref().unwrap();
+            assert_eq!(stats.read_bytes_total, ticks * 3);
+            assert_eq!(stats.write_bytes_total, ticks * 4);
+            assert_eq!(stats.cpu_percent, (step > 0).then_some(50.0));
+            assert!(rows[1].command_line.is_none() && rows[1].exe_path.is_none());
+            assert!(rows[2].telemetry.as_ref().unwrap().cpu_percent.is_none());
+        }
+        assert_eq!(reads, [11, 22]);
+        assert_eq!(history.previous.len(), 2);
+    }
+
+    #[test]
+    fn same_second_pid_reuse_and_missing_identity_discard_metadata_and_cpu_baseline() {
+        let mut history = ProcessHistory::default();
+        let now = Instant::now();
+        let old = UNIX_EPOCH;
+        let new = old + Duration::from_nanos(100);
+        let mut lookups = 0;
+        for (step, start, expected) in [
+            (0, Some(old), Some("old")),
+            (1, Some(new), Some("new")),
+            (2, None, None),
+            (3, Some(new), Some("new")),
+        ] {
+            let rows = history.update(
+                vec![sample(10, start, step)],
+                now + Duration::from_secs(step),
+                true,
+                false,
+                |_, created| {
+                    lookups += 1;
+                    Some(ProcessMetadata {
+                        command_line: Some(if created == old { "old" } else { "new" }.into()),
+                        ..Default::default()
+                    })
+                },
+            );
+            assert_eq!(rows[0].command_line.as_deref(), expected);
+            assert_eq!(rows[0].telemetry.as_ref().unwrap().cpu_percent, None);
+        }
+        assert_eq!(lookups, 3);
+        history.update(Vec::new(), now, false, false, |_, _| unreachable!());
+        assert!(history.previous.is_empty());
+    }
+
+    #[test]
+    fn idle_ticks_do_not_contribute_to_process_cpu_totals() {
+        let mut history = ProcessHistory::default();
+        let now = Instant::now();
+        for step in 0..2 {
+            let rows = history.update(
+                vec![sample(0, Some(UNIX_EPOCH), step * 20_000_000)],
+                now + Duration::from_secs(step),
+                true,
+                false,
+                |_, _| unreachable!("idle has no user-mode metadata"),
+            );
+            assert_eq!(rows[0].telemetry.as_ref().unwrap().cpu_percent, None);
+        }
+    }
+
+    #[test]
+    fn cpu_requires_monotonic_counters_and_positive_elapsed_time() {
+        assert_eq!(cpu_percent(1, 1, Duration::ZERO), None);
+        assert_eq!(cpu_percent(10, 9, Duration::from_secs(1)), None);
+        assert_eq!(cpu_percent(1, 1, Duration::from_secs(1)), Some(0.0));
+        assert_eq!(
+            cpu_percent(0, 10_000_000, Duration::from_millis(500)),
+            Some(200.0)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn metadata_is_rejected_if_pid_changed_since_the_kernel_sample() {
+        let pid = std::process::id();
+        let start = process_identity::process_start_time(pid).unwrap();
+        let data = ProcessMetadata::read(pid, start).unwrap();
+        assert!(data.command_line.is_some() && data.exe_path.is_some());
+        assert!(ProcessMetadata::read(pid, start + Duration::from_nanos(100)).is_none());
+    }
+
     #[cfg(windows)]
     #[test]
     fn replacement_row_uses_only_the_new_owners_process() {
@@ -685,6 +1054,31 @@ mod tests {
                 .canonicalize()
                 .unwrap()
         };
+        let mut history = ProcessHistory::default();
+        let mut recorded = |include_cwd| {
+            history
+                .update(
+                    vec![sample(pid, Some(start), 0)],
+                    Instant::now(),
+                    false,
+                    include_cwd,
+                    ProcessMetadata::read,
+                )
+                .pop()
+                .unwrap()
+        };
+        let first = recorded(true);
+        let action = collect_single_process_for_action(pid, &Settings::default()).unwrap();
+        assert!(first
+            .command_line
+            .as_ref()
+            .is_some_and(|cmd| cmd.contains("cd src")));
+        assert_eq!(first.command_line, action.command_line);
+        assert_eq!(first.exe_path, action.exe_path);
+        assert_eq!(
+            std::fs::canonicalize(first.cwd.unwrap()).unwrap(),
+            root.canonicalize().unwrap()
+        );
         assert_eq!(cwd(), root.canonicalize().unwrap());
         child.stdin.as_mut().unwrap().write_all(b"go\r\n").unwrap();
         let mut line = String::new();
@@ -693,6 +1087,14 @@ mod tests {
             .unwrap();
         assert_eq!(line.trim(), "ready");
         assert_eq!(cwd(), root.join("src").canonicalize().unwrap());
+        let second = recorded(true);
+        assert_eq!(second.command_line, first.command_line);
+        assert_eq!(
+            std::fs::canonicalize(second.cwd.unwrap()).unwrap(),
+            root.join("src").canonicalize().unwrap()
+        );
+        assert!(recorded(false).cwd.is_none());
+        assert!(history.cwd_system.is_none());
         drop(child.stdin.take());
         child.wait().unwrap();
     }
