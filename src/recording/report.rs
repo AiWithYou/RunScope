@@ -18,6 +18,7 @@ pub struct Report {
 
 pub struct Journal {
     file: File,
+    buf: Vec<u8>,
     pub directory: PathBuf,
     pub bytes: u64,
     limit: u64,
@@ -52,6 +53,7 @@ impl Journal {
             .open(directory.join("samples.jsonl"))?;
         let mut journal = Self {
             file,
+            buf: Vec::new(),
             directory,
             bytes: 0,
             limit: header.config.max_log_bytes,
@@ -70,20 +72,21 @@ impl Journal {
             !self.failed,
             "journal has a failed write; preserve its recoverable prefix"
         );
-        let mut bytes = serde_json::to_vec(record)?;
+        self.buf.clear();
+        serde_json::to_writer(&mut self.buf, record)?;
         ensure!(
-            bytes.len() < MAX_LINE_BYTES,
+            self.buf.len() < MAX_LINE_BYTES,
             "sample exceeds the 4 MiB safety limit; narrow the recording scope"
         );
-        bytes.push(b'\n');
-        if self.bytes.saturating_add(bytes.len() as u64) > self.limit {
+        self.buf.push(b'\n');
+        if self.bytes.saturating_add(self.buf.len() as u64) > self.limit {
             return Ok(false);
         }
         // A partial write must remain the final record; never append an end marker to it.
         self.failed = true;
-        self.file.write_all(&bytes)?;
+        self.file.write_all(&self.buf)?;
         self.file.flush()?;
-        self.bytes += bytes.len() as u64;
+        self.bytes += self.buf.len() as u64;
         self.failed = false;
         Ok(true)
     }
@@ -321,11 +324,43 @@ mod tests {
         ))
     }
     #[test]
+    fn journal_reuses_storage_and_writes_only_the_current_json_line() {
+        let root = root();
+        let mut journal = Journal::create(&root, &Header::new(Config::default())).unwrap();
+        let mut tracker = Tracker::new(Config::default());
+        let snapshot = ProcessSnapshot {
+            vram_status: "横\n".repeat(500),
+            ..Default::default()
+        };
+        let frame = tracker.sample(snapshot, 0, 0, |_, _| None);
+        assert!(journal.append(&Record::Frame(Box::new(frame))).unwrap());
+        let storage = (journal.buf.as_ptr(), journal.buf.capacity());
+        let frame = tracker.sample(ProcessSnapshot::default(), 1, 0, |_, _| None);
+        assert!(journal.append(&Record::Frame(Box::new(frame))).unwrap());
+        assert!(journal
+            .append(&Record::End {
+                reason: "done".into()
+            })
+            .unwrap());
+        assert_eq!(storage, (journal.buf.as_ptr(), journal.buf.capacity()));
+        let path = journal.directory.join("samples.jsonl");
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(log.len() as u64, journal.bytes);
+        assert!(log.ends_with('\n'));
+        assert_eq!(log.lines().count(), 4);
+        let report = recover(&path).unwrap();
+        assert_eq!(report.summary.sample_count, 2);
+        assert_eq!(report.completion, "done");
+        drop(journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn recovery_keeps_complete_prefix_and_rejects_corrupt_middle() {
         let root = root();
         let header = Header::new(Config::default());
         let mut journal = Journal::create(&root, &header).unwrap();
-        let frame = Tracker::new(Config::default()).sample(ProcessSnapshot::default(), 0, 0);
+        let frame =
+            Tracker::new(Config::default()).sample(ProcessSnapshot::default(), 0, 0, |_, _| None);
         journal.append(&Record::Frame(Box::new(frame))).unwrap();
         let path = journal.directory.join("samples.jsonl");
         drop(journal);

@@ -1,7 +1,6 @@
 use super::{worker, *};
 use crate::app::WatcherApp;
 use std::path::PathBuf;
-use std::time::Duration;
 
 /// Composition keeps recording state independent of inspector filters and termination actions.
 pub struct DiagnosticsApp {
@@ -140,25 +139,26 @@ impl DiagnosticsApp {
                             Err(error) => { ui.colored_label(ui.visuals().error_fg_color, format!("{error}\nRecover samples.jsonl with --report.")); }
                         }
                     } else if run.stopping { ui.label("Finishing the current sample and writing reports..."); }
-                    let p = &run.progress;
-                    ui.label(format!("{} samples · {:.1}s · {} processes · last collection {}ms · log {:.1} MiB",
-                        p.samples, p.elapsed_ms as f64 / 1000.0, p.totals.process_count, p.collection_ms, p.log_bytes as f64 / 1048576.0));
-                    let vram = p.totals.vram_bytes_known.map(|v| format!("{:.1} MiB", v as f64 / 1048576.0)).unwrap_or_else(|| "N/A".into());
-                    let cpu = p.totals.cpu_percent_known.map(|v| format!("{v:.1}%")).unwrap_or_else(|| "N/A".into());
-                    ui.label(format!("RAM sum {:.1} MiB · known VRAM {vram} ({}/{}) · known CPU {cpu} ({}/{})",
-                        p.totals.ram_bytes as f64 / 1048576.0, p.totals.vram_known_count, p.totals.process_count,
-                        p.totals.cpu_known_count, p.totals.process_count));
-                    ui.small("RAM is a sum of working sets; shared pages can be counted twice. CPU 100% = one logical CPU.");
-                    draw_chart(ui, &p.points);
-                    ui.small(&p.vram_status);
-                    ui.strong("Recent observations");
-                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                        for event in &p.last_events {
-                            let process = event.process.as_ref().map(|p| format!("PID {} {}", p.pid, p.name)).unwrap_or_default();
-                            ui.label(format!("{:.1}s · {} · {process}", event.elapsed_ms as f64 / 1000.0, event.kind));
-                            ui.small(&event.message);
-                        }
-                    });
+                    if let Some(p) = &run.progress {
+                        ui.label(format!("{} samples · {:.1}s · {} processes · last collection {}ms · log {:.1} MiB",
+                            p.samples, p.elapsed_ms as f64 / 1000.0, p.totals.process_count, p.collection_ms, p.log_bytes as f64 / 1048576.0));
+                        let vram = p.totals.vram_bytes_known.map(|v| format!("{:.1} MiB", v as f64 / 1048576.0)).unwrap_or_else(|| "N/A".into());
+                        let cpu = p.totals.cpu_percent_known.map(|v| format!("{v:.1}%")).unwrap_or_else(|| "N/A".into());
+                        ui.label(format!("RAM sum {:.1} MiB · known VRAM {vram} ({}/{}) · known CPU {cpu} ({}/{})",
+                            p.totals.ram_bytes as f64 / 1048576.0, p.totals.vram_known_count, p.totals.process_count,
+                            p.totals.cpu_known_count, p.totals.process_count));
+                        ui.small("RAM is a sum of working sets; shared pages can be counted twice. CPU 100% = one logical CPU.");
+                        draw_chart(ui, &p.points);
+                        ui.small(&p.vram_status);
+                        ui.strong("Recent observations");
+                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                            for event in &p.last_events {
+                                let process = event.process.as_ref().map(|p| format!("PID {} {}", p.pid, p.name)).unwrap_or_default();
+                                ui.label(format!("{:.1}s · {} · {process}", event.elapsed_ms as f64 / 1000.0, event.kind));
+                                ui.small(&event.message);
+                            }
+                        });
+                    }
                     ui.separator();
                     ui.label(run.directory.to_string_lossy());
                 } else {
@@ -198,10 +198,6 @@ impl eframe::App for DiagnosticsApp {
         }
         if self.show_recorder {
             self.window(ctx);
-        }
-        // Repaint only while recording; no extra idle timer. Collection runs on its own thread.
-        if self.active() {
-            ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
 }

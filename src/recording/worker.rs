@@ -2,7 +2,10 @@ use super::{
     report::{write_report, Journal, Report},
     *,
 };
-use crate::{collectors::process_collector::ProcessCollector, settings::Settings};
+use crate::{
+    collectors::process_collector::{query_process_cwd, ProcessCollector},
+    settings::Settings,
+};
 use anyhow::Context;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -24,14 +27,53 @@ pub struct Progress {
     pub vram_status: String,
 }
 
+fn recent_points(points: &mut VecDeque<Point>) -> Vec<Point> {
+    let points = points.make_contiguous();
+    points[points.len().saturating_sub(120)..].to_vec()
+}
+
+enum WorkerEvent {
+    Progress(Progress),
+    Finished(Result<String, String>),
+}
+
+#[derive(Default)]
+struct Control {
+    stop: AtomicBool,
+    progress_pending: AtomicBool,
+}
+
+struct Worker {
+    control: Arc<Control>,
+    sender: mpsc::SyncSender<WorkerEvent>,
+    repaint: Option<egui::Context>,
+}
+
+impl Worker {
+    fn progress(&self, build: impl FnOnce() -> Progress) {
+        if self.repaint.is_none() || self.control.progress_pending.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.send(WorkerEvent::Progress(build()));
+    }
+
+    fn send(&self, event: WorkerEvent) {
+        if self.sender.send(event).is_ok() {
+            if let Some(ctx) = &self.repaint {
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
 pub struct Run {
     pub directory: PathBuf,
-    pub progress: Progress,
+    pub progress: Option<Progress>,
     pub stopping: bool,
     pub outcome: Option<Result<String, String>>,
-    receiver: mpsc::Receiver<Progress>,
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<anyhow::Result<String>>>,
+    receiver: mpsc::Receiver<WorkerEvent>,
+    control: Arc<Control>,
+    handle: Option<JoinHandle<()>>,
 }
 
 impl Run {
@@ -44,58 +86,74 @@ impl Run {
         config.validate()?;
         let header = Header::new(config);
         let journal = Journal::create(root, &header)?;
-        let directory = journal.directory.clone();
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = stop.clone();
+        Self::spawn(journal.directory.clone(), repaint, move |worker| {
+            record(journal, header, settings, worker)
+        })
+    }
+
+    fn spawn(
+        directory: PathBuf,
+        repaint: Option<egui::Context>,
+        job: impl FnOnce(&Worker) -> anyhow::Result<String> + Send + 'static,
+    ) -> anyhow::Result<Self> {
+        // At most one pending preview. Always reserve the other slot for completion,
+        // even if a minimized window hasn't polled since recording started.
+        let (sender, receiver) = mpsc::sync_channel(2);
+        let control = Arc::new(Control::default());
+        let progress = repaint.as_ref().map(|_| Progress::default());
+        let worker = Worker {
+            control: control.clone(),
+            sender,
+            repaint,
+        };
         let handle = thread::Builder::new()
             .name("runscope-recorder".into())
             .spawn(move || {
-                let result = record(
-                    journal,
-                    header,
-                    settings,
-                    &worker_stop,
-                    sender,
-                    repaint.as_ref(),
-                );
-                if let Some(ctx) = repaint {
-                    ctx.request_repaint();
-                }
-                result
+                // A panic must also wake the UI. Never resume the failed recording.
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&worker)))
+                        .map_err(|_| {
+                            "recorder worker panicked; recover samples.jsonl with --report"
+                                .to_owned()
+                        })
+                        .and_then(|result| result.map_err(|e| format!("{e:#}")));
+                worker.send(WorkerEvent::Finished(result));
             })
             .context("cannot start recorder worker")?;
         Ok(Self {
             directory,
-            progress: Progress::default(),
+            progress,
             stopping: false,
             outcome: None,
             receiver,
-            stop,
+            control,
             handle: Some(handle),
         })
     }
 
     pub fn stop(&mut self) {
         self.stopping = true;
-        self.stop.store(true, Ordering::Relaxed);
+        self.control.stop.store(true, Ordering::Relaxed);
         if let Some(handle) = &self.handle {
             handle.thread().unpark();
         }
     }
 
     pub fn poll(&mut self) {
-        while let Ok(progress) = self.receiver.try_recv() {
-            self.progress = progress;
-        }
-        if self.handle.as_ref().is_some_and(|h| h.is_finished()) {
-            let handle = self.handle.take().expect("checked recorder handle");
-            self.outcome = Some(match handle.join() {
-                Ok(result) => result.map_err(|e| format!("{e:#}")),
-                Err(_) => {
-                    Err("recorder worker panicked; recover samples.jsonl with --report".into())
+        while let Ok(event) = self.receiver.try_recv() {
+            match event {
+                WorkerEvent::Progress(progress) => {
+                    self.progress = Some(progress);
+                    self.control
+                        .progress_pending
+                        .store(false, Ordering::Relaxed);
                 }
-            });
+                WorkerEvent::Finished(result) => {
+                    self.outcome = Some(result);
+                    // The worker may still be inside the repaint callback. Never join it here.
+                    self.handle = None;
+                }
+            }
         }
     }
 
@@ -114,10 +172,9 @@ fn record(
     mut journal: Journal,
     header: Header,
     settings: Settings,
-    stop: &AtomicBool,
-    sender: mpsc::SyncSender<Progress>,
-    repaint: Option<&egui::Context>,
+    worker: &Worker,
 ) -> anyhow::Result<String> {
+    let stop = &worker.control.stop;
     let mut collector = ProcessCollector::default();
     let mut tracker = Tracker::new(header.config.clone());
     let mut summary = Summary::default();
@@ -134,13 +191,18 @@ fn record(
                 return Ok("duration reached".into());
             }
             let collecting = Instant::now();
-            let snapshot = collector.collect(&settings, true, header.config.include_sensitive)?;
+            let snapshot = collector.collect(&settings, true, false)?;
             let collection_ms = collecting.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            let frame = tracker.sample(
+            let mut frame = tracker.sample(
                 snapshot,
                 started.elapsed().as_millis().min(u64::MAX as u128) as u64,
                 collection_ms,
+                query_process_cwd,
             );
+            if header.config.include_sensitive {
+                // Include the scoped CWD reads in the overrun metric.
+                frame.collection_ms = collecting.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            }
             let record = Record::Frame(Box::new(frame));
             if !journal.append(&record)? {
                 return Ok("log size limit reached; final sample was not written".into());
@@ -148,30 +210,19 @@ fn record(
             let Record::Frame(frame) = record else {
                 unreachable!()
             };
+            let frame = *frame;
             summary.push(&frame, header.config.interval_seconds * 1000);
             last_observation = frame.processes;
-            let _ = sender.try_send(Progress {
+            worker.progress(|| Progress {
                 samples: summary.sample_count,
                 elapsed_ms: frame.elapsed_ms,
-                collection_ms,
+                collection_ms: frame.collection_ms,
                 log_bytes: journal.bytes,
                 totals: frame.totals,
                 last_events: summary.events.iter().rev().take(8).cloned().collect(),
-                points: summary
-                    .points
-                    .iter()
-                    .rev()
-                    .take(120)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect(),
+                points: recent_points(&mut summary.points),
                 vram_status: frame.vram_status,
             });
-            if let Some(ctx) = repaint {
-                ctx.request_repaint();
-            }
             // No catch-up burst. Stop wakes this wait; overruns get a minimum quiet period.
             let remaining = interval
                 .saturating_sub(collecting.elapsed())
@@ -219,4 +270,110 @@ pub fn default_root() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join("RunScope")
         .join("recordings")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn pause_on_repaint() -> (egui::Context, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let ctx = egui::Context::default();
+        let (woke, wake) = mpsc::sync_channel(1);
+        let (resume, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        ctx.set_request_repaint_callback(move |_| {
+            woke.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+        });
+        (ctx, wake, resume)
+    }
+
+    #[test]
+    fn progress_is_queued_before_repaint_and_leaves_room_for_completion() {
+        let (ctx, wake, resume) = pause_on_repaint();
+        let mut run = Run::spawn(PathBuf::new(), Some(ctx), |worker| {
+            worker.progress(|| Progress {
+                samples: 1,
+                ..Default::default()
+            });
+            worker.progress(|| Progress {
+                samples: 2,
+                ..Default::default()
+            });
+            worker.progress(|| panic!("a second pending preview was built"));
+            Ok("done".into())
+        })
+        .unwrap();
+        wake.recv_timeout(TIMEOUT).unwrap();
+        run.poll();
+        assert_eq!(run.progress.as_ref().unwrap().samples, 1);
+        assert!(run.active());
+        resume.send(()).unwrap();
+        // egui coalesces requests until the next pass. Both outstanding events
+        // must fit without any additional UI polling.
+        let deadline = Instant::now() + TIMEOUT;
+        while !run.handle.as_ref().unwrap().is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        run.poll();
+        assert_eq!(run.progress.as_ref().unwrap().samples, 2);
+        assert_eq!(run.outcome, Some(Ok("done".into())));
+        assert!(!run.active());
+    }
+
+    #[test]
+    fn finish_wakes_ui_with_error_before_thread_returns() {
+        let (ctx, wake, resume) = pause_on_repaint();
+        let mut run = Run::spawn(PathBuf::new(), Some(ctx), |_| bail!("export failed")).unwrap();
+        wake.recv_timeout(TIMEOUT).unwrap();
+        assert!(!run.handle.as_ref().unwrap().is_finished());
+        run.poll();
+        assert!(!run.active());
+        assert_eq!(run.outcome, Some(Err("export failed".into())));
+        resume.send(()).unwrap();
+    }
+
+    #[test]
+    fn headless_worker_skips_progress_and_reports_panics() {
+        let run = Run::spawn(PathBuf::new(), None, |worker| {
+            worker.progress(|| panic!("headless preview was built"));
+            Ok("duration reached".into())
+        })
+        .unwrap();
+        assert!(run.progress.is_none());
+        assert!(matches!(
+            run.receiver.recv_timeout(TIMEOUT).unwrap(),
+            WorkerEvent::Finished(Ok(reason)) if reason == "duration reached"
+        ));
+        let run = Run::spawn(PathBuf::new(), None, |_| panic!("simulated failure")).unwrap();
+        assert!(matches!(
+            run.receiver.recv_timeout(TIMEOUT).unwrap(),
+            WorkerEvent::Finished(Err(reason)) if reason.contains("--report")
+        ));
+    }
+
+    #[test]
+    fn preview_copies_the_chronological_tail_of_a_wrapped_queue() {
+        let mut points = VecDeque::with_capacity(128);
+        assert!(recent_points(&mut points).is_empty());
+        for elapsed_ms in 0..180 {
+            if points.len() == 128 {
+                points.pop_front();
+            }
+            points.push_back(Point {
+                elapsed_ms,
+                collection_ms: 0,
+                totals: Totals::default(),
+                system_memory: None,
+            });
+        }
+        assert!(!points.as_slices().1.is_empty());
+        let tail = recent_points(&mut points);
+        assert!(tail.iter().map(|p| p.elapsed_ms).eq(60..180));
+        assert!(points.iter().map(|p| p.elapsed_ms).eq(52..180));
+    }
 }

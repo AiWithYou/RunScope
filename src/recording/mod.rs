@@ -243,20 +243,74 @@ pub enum Record {
 pub struct Tracker {
     config: Config,
     sequence: u64,
-    previous: HashMap<ProcessKey, ProcessSample>,
-    retained_tree: HashSet<ProcessKey>,
+    previous: HashMap<(u32, SystemTime), ProcessSample>,
+    root_start_ns: Option<u128>,
     pressure_active: bool,
 }
 
 impl Tracker {
     pub fn new(config: Config) -> Self {
+        // The configured root is serialized. All live identities stay in native time.
+        let root_start_ns = match &config.mode {
+            CaptureMode::Tree { root } => root.started_unix_ns.parse().ok(),
+            _ => None,
+        };
         Self {
             config,
             sequence: 0,
             previous: HashMap::new(),
-            retained_tree: HashSet::new(),
+            root_start_ns,
             pressure_active: false,
         }
+    }
+
+    fn choose<'a>(&self, all: &'a [ProcessInfo]) -> Vec<(&'a ProcessInfo, Option<&'static str>)> {
+        let (mut chosen, mut remaining) = match self.config.mode {
+            CaptureMode::All => (Vec::with_capacity(all.len()), HashMap::new()),
+            _ => {
+                let child_count = all.iter().map(|p| p.children.len()).sum();
+                (Vec::new(), HashMap::with_capacity(child_count))
+            }
+        };
+        for process in all {
+            let (include, hint) = match &self.config.mode {
+                CaptureMode::All => (true, None),
+                CaptureMode::AiWorkloads => {
+                    let hint = workload_hint(process);
+                    (hint != "Other", Some(hint))
+                }
+                CaptureMode::Tree { root } => {
+                    // Previously observed descendants survive root exit, but not PID reuse.
+                    let tracked = process.start_time.is_some_and(|start| {
+                        self.previous.contains_key(&(process.pid, start))
+                            || (process.pid == root.pid
+                                && start
+                                    .duration_since(UNIX_EPOCH)
+                                    .is_ok_and(|age| Some(age.as_nanos()) == self.root_start_ns))
+                    });
+                    (tracked, None)
+                }
+            };
+            if include {
+                chosen.push((process, hint));
+            } else if process.parent_pid.is_some() {
+                // Only a verified child can be reached from a selected process.
+                remaining.insert(process.pid, (process, hint));
+            }
+        }
+        // The collector already verified the links and creation times. Removing each
+        // descendant once also handles overlapping AI roots and equal-time cycles.
+        let mut next = 0;
+        while next < chosen.len() && !remaining.is_empty() {
+            let parent = chosen[next].0;
+            for child in &parent.children {
+                if let Some(entry) = remaining.remove(child) {
+                    chosen.push(entry);
+                }
+            }
+            next += 1;
+        }
+        chosen
     }
 
     pub fn sample(
@@ -264,130 +318,51 @@ impl Tracker {
         snapshot: ProcessSnapshot,
         elapsed_ms: u64,
         collection_ms: u64,
+        mut query_cwd: impl FnMut(u32, Option<SystemTime>) -> Option<String>,
     ) -> Frame {
-        let all = &snapshot.processes;
-        let keys: HashMap<_, _> = all
-            .iter()
-            .filter_map(|p| ProcessKey::of(p).map(|k| (p.pid, k)))
-            .collect();
-        let mut hints = HashMap::new();
-        let mut chosen: HashSet<u32> = match &self.config.mode {
-            CaptureMode::All => all.iter().map(|p| p.pid).collect(),
-            CaptureMode::AiWorkloads => all
-                .iter()
-                .filter_map(|p| {
-                    let hint = workload_hint(p);
-                    hints.insert(p.pid, hint);
-                    (hint != "Other").then_some(p.pid)
-                })
-                .collect(),
-            CaptureMode::Tree { root } => {
-                self.retained_tree.retain(|k| keys.get(&k.pid) == Some(k));
-                self.retained_tree.insert(root.clone());
-                self.retained_tree
-                    .iter()
-                    .filter(|k| keys.get(&k.pid) == Some(*k))
-                    .map(|k| k.pid)
-                    .collect()
-            }
-        };
-        // Verified parent relationships only. Retain children when the original parent disappears.
-        if !matches!(self.config.mode, CaptureMode::All) {
-            let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-            for process in all {
-                if let Some(parent) = process.parent_pid {
-                    if let (Some(child_key), Some(parent_key)) =
-                        (keys.get(&process.pid), keys.get(&parent))
-                    {
-                        if child_key.started_unix_ns.parse::<u128>().ok()
-                            >= parent_key.started_unix_ns.parse::<u128>().ok()
-                        {
-                            children.entry(parent).or_default().push(process.pid);
-                        }
-                    }
-                }
-            }
-            let mut queue: VecDeque<_> = chosen.iter().copied().collect();
-            while let Some(parent) = queue.pop_front() {
-                for &child in children.get(&parent).into_iter().flatten() {
-                    if chosen.insert(child) {
-                        queue.push_back(child);
-                    }
-                }
-            }
-        }
-        if matches!(self.config.mode, CaptureMode::Tree { .. }) {
-            self.retained_tree = chosen
-                .iter()
-                .filter_map(|pid| keys.get(pid).cloned())
-                .collect();
-        }
-        let mut processes: Vec<_> = all
-            .iter()
-            .filter(|p| chosen.contains(&p.pid))
-            .map(|process| {
-                let identity = ProcessKey::of(process);
-                let previous = identity.as_ref().and_then(|key| self.previous.get(key));
-                let telemetry = process.telemetry.as_ref();
-                let read = telemetry.map(|t| t.read_bytes_total);
-                let write = telemetry.map(|t| t.write_bytes_total);
-                let mut ports: Vec<_> = process.local_endpoints.iter().map(|e| e.port).collect();
-                ports.sort_unstable();
-                ports.dedup();
-                ProcessSample {
-                    pid: process.pid,
-                    identity,
-                    parent_pid: process.parent_pid,
-                    name: clipped(&process.name, 256),
-                    workload_hint: hints
-                        .get(&process.pid)
-                        .copied()
-                        .unwrap_or_else(|| workload_hint(process))
-                        .into(),
-                    ram_bytes: process.ram_bytes,
-                    vram_bytes: process.vram_bytes(),
-                    cpu_percent: telemetry
-                        .and_then(|t| t.cpu_percent)
-                        .filter(|v| v.is_finite() && *v >= 0.0),
-                    io_read_bytes_total: read,
-                    io_write_bytes_total: write,
-                    io_read_bytes_delta: read
-                        .and_then(|v| v.checked_sub(previous?.io_read_bytes_total?)),
-                    io_write_bytes_delta: write
-                        .and_then(|v| v.checked_sub(previous?.io_write_bytes_total?)),
-                    listening_ports: ports,
-                    sensitive: self.config.include_sensitive.then(|| SensitiveMetadata {
-                        executable: process.exe_path.as_ref().map(|s| clipped(s, 4096)),
-                        command_line: process.command_line.as_ref().map(|s| clipped(s, 4096)),
-                        cwd: process.cwd.as_ref().map(|s| clipped(s, 4096)),
-                    }),
-                }
-            })
-            .collect();
-        processes.sort_by_key(|p| p.pid);
-        let mut totals = Totals::default();
+        let chosen = self.choose(&snapshot.processes);
+        let mut current = HashMap::with_capacity(chosen.len());
         let mut events = Vec::new();
-        let current: HashMap<_, _> = processes
-            .iter()
-            .filter_map(|p| p.identity.clone().map(|k| (k, p.clone())))
-            .collect();
-        for process in &processes {
-            totals.process_count += 1;
-            totals.ram_bytes = totals.ram_bytes.saturating_add(process.ram_bytes);
-            if let Some(vram) = process.vram_bytes {
-                totals.vram_bytes_known =
-                    Some(totals.vram_bytes_known.unwrap_or(0).saturating_add(vram));
-                totals.vram_known_count += 1;
-            }
-            if let Some(cpu) = process.cpu_percent {
-                totals.cpu_percent_known = Some(totals.cpu_percent_known.unwrap_or(0.0) + cpu);
-                totals.cpu_known_count += 1;
-            }
-            if let Some(key) = &process.identity {
-                let kind = match self.previous.get(key) {
+        let mut processes = Vec::with_capacity(chosen.len());
+        for (process, hint) in chosen {
+            let identity = ProcessKey::of(process);
+            let key = process.start_time.map(|start| (process.pid, start));
+            let previous = key.and_then(|key| self.previous.get(&key));
+            let telemetry = process.telemetry.as_ref();
+            let read = telemetry.map(|t| t.read_bytes_total);
+            let write = telemetry.map(|t| t.write_bytes_total);
+            let mut ports: Vec<_> = process.local_endpoints.iter().map(|e| e.port).collect();
+            ports.sort_unstable();
+            ports.dedup();
+            let sample = ProcessSample {
+                pid: process.pid,
+                identity,
+                parent_pid: process.parent_pid,
+                name: clipped(&process.name, 256),
+                workload_hint: hint.unwrap_or_else(|| workload_hint(process)).into(),
+                ram_bytes: process.ram_bytes,
+                vram_bytes: process.vram_bytes(),
+                cpu_percent: telemetry
+                    .and_then(|t| t.cpu_percent)
+                    .filter(|v| v.is_finite() && *v >= 0.0),
+                io_read_bytes_total: read,
+                io_write_bytes_total: write,
+                io_read_bytes_delta: read
+                    .and_then(|v| v.checked_sub(previous?.io_read_bytes_total?)),
+                io_write_bytes_delta: write
+                    .and_then(|v| v.checked_sub(previous?.io_write_bytes_total?)),
+                listening_ports: ports,
+                sensitive: self.config.include_sensitive.then(|| SensitiveMetadata {
+                    executable: process.exe_path.as_ref().map(|s| clipped(s, 4096)),
+                    command_line: process.command_line.as_ref().map(|s| clipped(s, 4096)),
+                    cwd: query_cwd(process.pid, process.start_time).map(|s| clipped(&s, 4096)),
+                }),
+            };
+            if let Some(key) = key.filter(|_| sample.identity.is_some()) {
+                let kind = match previous {
                     None => Some("first_seen"),
                     Some(old)
-                        if process.ram_bytes.saturating_sub(old.ram_bytes) >= 256 * 1024 * 1024 =>
+                        if sample.ram_bytes.saturating_sub(old.ram_bytes) >= 256 * 1024 * 1024 =>
                     {
                         Some("ram_growth")
                     }
@@ -404,9 +379,26 @@ impl Tracker {
                             "Working set increased by at least 256 MiB since the previous sample."
                                 .into()
                         },
-                        process: Some(process.clone()),
+                        process: Some(sample.clone()),
                     });
                 }
+                current.insert(key, sample.clone());
+            }
+            processes.push(sample);
+        }
+        processes.sort_by_key(|p| p.pid);
+        let mut totals = Totals::default();
+        for process in &processes {
+            totals.process_count += 1;
+            totals.ram_bytes = totals.ram_bytes.saturating_add(process.ram_bytes);
+            if let Some(vram) = process.vram_bytes {
+                totals.vram_bytes_known =
+                    Some(totals.vram_bytes_known.unwrap_or(0).saturating_add(vram));
+                totals.vram_known_count += 1;
+            }
+            if let Some(cpu) = process.cpu_percent {
+                totals.cpu_percent_known = Some(totals.cpu_percent_known.unwrap_or(0.0) + cpu);
+                totals.cpu_known_count += 1;
             }
         }
         for (key, previous) in &self.previous {
@@ -521,24 +513,89 @@ mod tests {
     }
 
     #[test]
+    fn verified_descendants_match_across_scopes_and_only_chosen_pids_query_cwd() {
+        let mut root = p(10, 100, None, 1);
+        root.children = vec![20, 40];
+        let mut child = p(20, 200, Some(10), 2);
+        child.name = "worker.exe".into();
+        child.children.push(30);
+        let mut grandchild = p(30, 200, Some(20), 3);
+        grandchild.name = "helper.exe".into();
+        let nested_ai = p(40, 300, Some(10), 4);
+        let mut other = p(50, 100, None, 5);
+        other.name = "other.exe".into();
+        let tree = CaptureMode::Tree {
+            root: ProcessKey::of(&root).unwrap(),
+        };
+        let input = snapshot(vec![grandchild, other, nested_ai, child, root]);
+
+        for mode in [CaptureMode::AiWorkloads, tree, CaptureMode::All] {
+            let expected = if matches!(mode, CaptureMode::All) {
+                vec![10, 20, 30, 40, 50]
+            } else {
+                vec![10, 20, 30, 40]
+            };
+            let mut queried = Vec::new();
+            let mut tracker = Tracker::new(Config {
+                mode,
+                include_sensitive: true,
+                ..Default::default()
+            });
+            let frame = tracker.sample(input.clone(), 0, 0, |pid, start| {
+                let process = input.processes.iter().find(|p| p.pid == pid).unwrap();
+                assert_eq!(start, process.start_time);
+                queried.push(pid);
+                Some(format!("dir-{pid}"))
+            });
+            queried.sort_unstable();
+            assert_eq!(queried, expected);
+            assert_eq!(
+                frame.processes.iter().map(|p| p.pid).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(frame.events.len(), expected.len());
+            for sample in &frame.processes {
+                let original = input
+                    .processes
+                    .iter()
+                    .find(|p| p.pid == sample.pid)
+                    .unwrap();
+                assert_eq!(sample.identity, ProcessKey::of(original));
+                assert_eq!(sample.workload_hint, workload_hint(original));
+                assert_eq!(
+                    sample.sensitive.as_ref().unwrap().cwd,
+                    Some(format!("dir-{}", sample.pid))
+                );
+            }
+        }
+        let frame = all().sample(input, 0, 0, |_, _| panic!("CWD lookup without opt-in"));
+        assert!(frame.processes.iter().all(|p| p.sensitive.is_none()));
+    }
+
+    #[test]
     fn tree_survives_root_exit_but_never_follows_reused_pid() {
-        let root = p(10, 100, None, 1);
+        let mut root = p(10, 100, None, 1);
+        root.children.push(20);
         let mut tracker = Tracker::new(Config {
             mode: CaptureMode::Tree {
                 root: ProcessKey::of(&root).unwrap(),
             },
             ..Default::default()
         });
-        let first = tracker.sample(snapshot(vec![root, p(20, 200, Some(10), 2)]), 0, 1);
+        let first = tracker.sample(
+            snapshot(vec![root, p(20, 200, Some(10), 2)]),
+            0,
+            1,
+            |_, _| None,
+        );
         assert_eq!(first.totals.process_count, 2);
+        let mut child = p(20, 200, None, 2);
+        child.children.push(30);
         let next = tracker.sample(
-            snapshot(vec![
-                p(10, 300, None, 9),
-                p(20, 200, None, 2),
-                p(30, 400, Some(20), 3),
-            ]),
+            snapshot(vec![p(10, 300, None, 9), child, p(30, 400, Some(20), 3)]),
             1000,
             1,
+            |_, _| None,
         );
         assert_eq!(
             next.processes.iter().map(|p| p.pid).collect::<Vec<_>>(),
@@ -551,12 +608,15 @@ mod tests {
                 .count(),
             1
         );
+        let reused = tracker.sample(snapshot(vec![p(20, 300, None, 2)]), 2000, 1, |_, _| None);
+        assert!(reused.processes.is_empty());
+        assert_eq!(reused.events.len(), 2);
     }
     #[test]
     fn pid_reuse_within_one_millisecond_does_not_share_baseline() {
         let mut tracker = all();
-        tracker.sample(snapshot(vec![p(1, 100, None, 99)]), 0, 0);
-        let frame = tracker.sample(snapshot(vec![p(1, 200, None, 10)]), 1000, 0);
+        tracker.sample(snapshot(vec![p(1, 100, None, 99)]), 0, 0, |_, _| None);
+        let frame = tracker.sample(snapshot(vec![p(1, 200, None, 10)]), 1000, 0, |_, _| None);
         assert!(frame.events.iter().any(|e| e.kind == "first_seen"));
         assert_eq!(
             frame
@@ -575,7 +635,7 @@ mod tests {
     fn unknown_vram_is_not_zero_and_sensitive_metadata_is_opt_in() {
         let mut process = p(1, 100, None, 5);
         process.command_line = Some("secret-token".into());
-        let frame = all().sample(snapshot(vec![process.clone()]), 0, 0);
+        let frame = all().sample(snapshot(vec![process.clone()]), 0, 0, |_, _| None);
         assert!(frame.totals.vram_bytes_known.is_none());
         assert!(!serde_json::to_string(&frame)
             .unwrap()
@@ -584,7 +644,7 @@ mod tests {
             vram_bytes: Some(0),
             ..Default::default()
         });
-        let frame = all().sample(snapshot(vec![process]), 0, 0);
+        let frame = all().sample(snapshot(vec![process]), 0, 0, |_, _| None);
         assert_eq!(frame.totals.vram_bytes_known, Some(0));
     }
     #[test]
@@ -596,31 +656,36 @@ mod tests {
             ..Default::default()
         });
         assert!(tracker
-            .sample(snapshot(vec![process.clone()]), 0, 0)
+            .sample(snapshot(vec![process.clone()]), 0, 0, |_, _| None)
             .processes[0]
             .io_read_bytes_delta
             .is_none());
         process.telemetry.as_mut().unwrap().read_bytes_total = 150;
         assert_eq!(
             tracker
-                .sample(snapshot(vec![process.clone()]), 1000, 0)
+                .sample(snapshot(vec![process.clone()]), 1000, 0, |_, _| None)
                 .processes[0]
                 .io_read_bytes_delta,
             Some(50)
         );
         process.telemetry.as_mut().unwrap().read_bytes_total = 1;
-        assert!(
-            tracker.sample(snapshot(vec![process]), 2000, 0).processes[0]
-                .io_read_bytes_delta
-                .is_none()
-        );
+        assert!(tracker
+            .sample(snapshot(vec![process]), 2000, 0, |_, _| None)
+            .processes[0]
+            .io_read_bytes_delta
+            .is_none());
     }
     #[test]
     fn summary_memory_is_bounded_and_preserves_all_time_peaks() {
         let mut tracker = all();
         let mut summary = Summary::default();
         for n in 0..5000 {
-            let frame = tracker.sample(snapshot(vec![p(1, (n + 1) * 100, None, 5000 - n)]), n, 0);
+            let frame = tracker.sample(
+                snapshot(vec![p(1, (n + 1) * 100, None, 5000 - n)]),
+                n,
+                0,
+                |_, _| None,
+            );
             summary.push(&frame, 1000);
         }
         assert_eq!(summary.points.len(), PREVIEW_LIMIT);
