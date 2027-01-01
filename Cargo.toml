@@ -1,6 +1,6 @@
 [package]
 name = "runscope"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2021"
 description = "A Windows flight recorder and process inspector for local AI workloads."
 license = "MIT"

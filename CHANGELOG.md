@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.1.1 — 2027-01-01
+
+### 記録中の重複処理を削減
+
+- Windowsのプロセス一覧を記録間隔ごとに1回取得し、親子関係、RAM、CPU、I/Oの集計に使います。
+- PIDと作成時刻で同じプロセスと確認できた場合は、実行ファイルのパスとコマンドラインを再利用します。プロセス操作時の確認は別途行います。
+- 記録画面の再描画を記録処理からの通知に合わせ、収集用のバッファを再利用します。
+
+### Changes
+
+- Read the Windows process table once per sample for ancestry, working sets, CPU and I/O.
+- Cache paths and command lines by PID and creation time. Keep action checks independent of the cache.
+- Trigger recorder repaints from worker events, reuse sampling buffers and parse GPU counter names in place.
+
 ## 2.1.0 — 2026-12-12
 
 ### 作業前と現在のメモリ使用量を比較

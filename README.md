@@ -2,9 +2,13 @@
 
 [日本語](#runscope-2--ai作業の記録とプロセス整理) / [English](#runscope-english) / [日本語 standalone](README.ja.md)
 
-**Windows向けの軽量プロセスインスペクター + 明示的に開始するフライトレコーダー。**
-通常起動は従来どおり手動ロードです。v2では「止まった後に何も分からない」を減らすため、
-対象プロセスと子プロセスのRAM・既知VRAM・CPU・I/Oを時系列で記録できます。
+**画像生成が止まったとき、直前までどのプロセスがどれだけメモリを使っていたか。**
+
+Windows用のRunScopeでは、作業前と現在のRAM・VRAM使用量を比較できます。途中の変化も見たい場合は、作業を始める前に **Flight Recorder** で記録を開始してください。子プロセスも追跡し、一覧から消えた後も最後に取得した値をHTMLレポートで確認できます。
+
+## [v2.1.1 の変更点](https://github.com/AiWithYou/RunScope/releases/tag/v2.1.1)
+
+記録中は、Windowsからプロセス一覧を取得する処理を各記録時点で1回にまとめました。同じプロセスの実行ファイルのパスやコマンドラインは再利用し、記録画面もデータの更新に合わせて再描画します。記録の開始・停止手順は従来どおりです。
 
 ## 作業前と比べる（v2.1.0）
 
@@ -376,6 +380,10 @@ Lightweight RAM/VRAM Process Inspector for Windows.
 RunScope is a small native desktop tool for manually inspecting RAM, NVIDIA VRAM, and localhost-style web listeners owned by running processes. It is built for cleanup during AI, Python, ComfyUI, Forge, Ollama, Node, VS Code, terminal, WSL, and Codex/Claude-style development workflows.
 
 The app is intentionally manual by default. It does not collect process data on startup, does not poll every UI frame, and samples CPU/I/O only in the explicitly started v2 recorder. Press `Load / Reload` when you want a fresh snapshot.
+
+## [What's new in v2.1.1](https://github.com/AiWithYou/RunScope/releases/tag/v2.1.1)
+
+Flight Recorder now reads the Windows process table once per sample, reuses paths and command lines while the process identity matches, and requests repaints when the recording worker sends updates. Recording controls are unchanged.
 
 ## Flight recorder (v2)
 
